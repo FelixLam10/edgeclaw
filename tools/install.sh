@@ -260,10 +260,40 @@ fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/edgeclaw-install.XXXXXX") || die "could not create a temp directory"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+# A failed download is not always "no such asset". curl/wget distinguish an HTTP
+# error (a missing asset) from a local write failure -- a full disk, a read-only
+# TMPDIR, a quota -- and the two need different advice. Exit 23 is curl's "write
+# error"; wget uses 3 for the same. Capture the code before composing the message
+# so a user with a disk problem is not sent chasing a nonexistent release asset.
+download_archive() {
+    # `||` keeps set -e from aborting the script on a non-zero download; the
+    # assignment captures curl/wget's exit code for the message below.
+    _rc=0
+    download "$1" "$2" || _rc=$?
+    [ "$_rc" -eq 0 ] && return 0
+    case "$_rc" in
+        22|8)  # curl: HTTP >=400 ; wget: server issued an error response
+            die "download failed: $1 (HTTP error $_rc)
+The tag may not have a ${target} asset. Check the assets at
+https://github.com/${REPO}/releases/tag/${tag}" ;;
+        23|3)  # curl: local write error ; wget: file write error
+            die "download failed: $1 (could not write the file, exit $_rc)
+This is a LOCAL filesystem problem, not a missing release asset. The download
+directory '${tmp}' may be full, read-only, or over quota. Set TMPDIR to a
+writable directory with free space and retry, e.g.
+  TMPDIR=/path/with/space sh $0 --tag ${tag}" ;;
+        6|7|5|4|2)  # curl DNS/connect/proxy ; wget network/DNS/timeout
+            die "download failed: $1 (network error $_rc)
+github.com could not be reached. Check connectivity and retry." ;;
+        *)
+            die "download failed: $1 (exit $_rc)
+The download failed for an unrecognised reason. Check the assets at
+https://github.com/${REPO}/releases/tag/${tag}" ;;
+    esac
+}
+
 printf 'Downloading %s (%s)\n' "$asset" "$tag"
-download "$url" "${tmp}/${asset}" || die "download failed: ${url}
-The tag exists but has no ${target} asset, or the network is unavailable. Check the assets
-at https://github.com/${REPO}/releases/tag/${tag}"
+download_archive "$url" "${tmp}/${asset}"
 
 # ── what was actually downloaded ────────────────────────────────────────────────────────
 # The archive is compared against the sha256 the release publishes next to it. That catches a
