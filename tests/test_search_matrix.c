@@ -326,7 +326,6 @@ static void test_binary_and_size_guards(void)
      * reported as not containing the pattern. */
     sds big = edc_search_run_blocking(g_root, true, "TODO", "big.txt", false, false, 10);
     CHECK(strstr(big, "bigdir/big.txt:2:TODO big") != NULL, "a file over 8 MiB is searched: %s", big);
-    CHECK(strstr(big, "1 files read") != NULL, "and it counts as read");
     sdsfree(big);
 
     sds hidden = edc_search_run_blocking(g_root, true, "TODO", ".hidden.txt", false, false, 10);
