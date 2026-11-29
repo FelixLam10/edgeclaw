@@ -618,7 +618,8 @@ static void check_window(const char *path, int64_t offset, int64_t limit, size_t
     EdcError *error = NULL;
     int64_t taken = -1, total = -1;
     bool cut = false;
-    sds got = edc_file_read_line_window(path, offset, limit, max_bytes, &taken, &total, &cut, &error);
+    /* want_total=true: these pin the exact totals, which is the mode that scans to the end. */
+    sds got = edc_file_read_line_window(path, offset, limit, max_bytes, &taken, &total, &cut, true, NULL, &error);
     if (!got)
     {
         fail("%s: read failed: %s", what, error ? error->message : "?");
@@ -704,7 +705,7 @@ static void test_read_line_window(void)
 
     /* A directory is refused with a message that names the path, not a confusing errno. */
     error = NULL;
-    sds dir_read = edc_file_read_line_window(root, 1, 0, 0, NULL, NULL, NULL, &error);
+    sds dir_read = edc_file_read_line_window(root, 1, 0, 0, NULL, NULL, NULL, false, NULL, &error);
     if (dir_read || !error)
         fail("reading a directory should fail with an error");
     else if (!strstr(error->message, "directory"))
@@ -719,7 +720,7 @@ static void test_read_line_window(void)
     /* A missing file: an error, never an empty window posing as content. */
     snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
     error = NULL;
-    sds missing = edc_file_read_line_window(path, 1, 0, 0, NULL, NULL, NULL, &error);
+    sds missing = edc_file_read_line_window(path, 1, 0, 0, NULL, NULL, NULL, false, NULL, &error);
     if (missing)
     {
         fail("a missing file must not produce content");

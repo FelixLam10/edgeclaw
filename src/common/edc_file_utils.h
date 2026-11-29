@@ -33,14 +33,21 @@ bool edc_file_write(const char *path, const char *content, ssize_t len, EdcError
  *   - inside the first line when that single line alone exceeds |max_bytes|, which is reported
  *     through |out_line_cut| so the caller can say so rather than pretend the line ended there.
  *
- * One sequential pass. |out_total| (optional) receives the file's line count, counted as the
- * same pass goes past the window, so the caller can describe the window exactly instead of
- * guessing. |out_taken| (optional) receives the number of lines the window holds, which the
- * caller cannot always recover from the bytes (a cut line, a file ending without a newline).
- * A trailing newline does not open an extra line; an empty file has 0 lines.
+ * One sequential pass. |out_taken| (optional) receives the number of lines the window holds,
+ * which the caller cannot always recover from the bytes (a cut line, a file ending without a
+ * newline). A trailing newline does not open an extra line; an empty file has 0 lines.
+ *
+ * |want_total| decides whether the pass reaches the end of the file:
+ *   - true: it counts every line, so |out_total| is exact -- and reading a 10 GB file costs a
+ *     10 GB scan, which is the price of being able to say "of N";
+ *   - false: it stops as soon as the window is complete, so a page costs one window plus at most
+ *     one chunk. |out_total| is then -1 unless the file ended inside the window, and |out_at_eof|
+ *     says which. This is what a pager wants: "more lines follow" is answerable without knowing
+ *     how many.
  * Returns the window's bytes (caller frees), or NULL with |error| set. */
 sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
-                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, EdcError **error);
+                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, bool want_total,
+                              bool *out_at_eof, EdcError **error);
 
 /* Restrict |path| to its owner: 0700 for a directory, 0600 for a regular file.
  *

@@ -446,13 +446,15 @@ static void test_read_pages_an_oversized_file(void)
         sdsfree(body);
     }
 
-    /* First window: no error, the same head marker the in-memory path emits, and the file is
-     * described by its real line count -- which the streaming reader learns in the same pass. */
+    /* First window: no error, the same head marker the in-memory path emits. The TOTAL is
+     * deliberately absent: this file is 18 MB, so counting its lines would mean reading all of it
+     * to fill one page, which is the cost the paging exists to avoid. Files that fit the window
+     * still report "of N" -- they are read to the end anyway. */
     CHECK(run_tool(&h, "read_file", args_path(path)), "the callback fired");
     CHECK(g_error == NULL, "a file this size is readable now (got: %.160s)", error_text());
     CHECK(g_result != NULL, "content came back");
-    CHECK(result_has("[lines 1-"), "the head marker says which lines: %.80s", result_text());
-    CHECK(result_has("of 600000]"), "and how many the file has: %.90s", result_text());
+    CHECK(result_has("[lines 1-2000]"), "the head marker names the window alone: %.80s", result_text());
+    CHECK(!result_has("of 600000"), "and claims no total, because finding it would mean a full scan");
     CHECK(result_has("000000 a line of filler text"), "including the first line");
     CHECK(result_has("more lines follow"), "and how to continue");
 

@@ -294,21 +294,32 @@ static int64_t count_lines(const char *p, size_t len)
 }
 
 /* The one place the window's text is written, so a caller that collected the bytes some other way
- * (read_file streams a file too large to load) cannot drift from the in-memory path. |whole| is
- * the caller's answer to "is this the entire file, so no marker is needed". */
+ * (read_file streams a file too large to load) cannot drift from the in-memory path.
+ *
+ * |total| < 0 means the file's line count is not known, because the streaming reader stopped once
+ * the window was full instead of scanning to the end -- reading 10 GB to write "of N" would defeat
+ * the point of paging. |has_more| then carries what the marker needs, so the continuation hint is
+ * never guessed. |whole| is the caller's answer to "is this the entire file, so no marker is
+ * needed". */
 static sds edc_fs_format_file_window(const char *body, size_t body_len, int64_t offset, int64_t taken,
-                                     int64_t total, bool line_cut, bool whole)
+                                     int64_t total, bool line_cut, bool whole, bool has_more)
 {
     sds out = sdsempty();
     if (!whole)
-        out = sdscatprintf(out, "[lines %" PRId64 "-%" PRId64 " of %" PRId64 "%s]\n", offset, offset + taken - 1,
-                           total, line_cut ? ", cut at 64 KiB" : "");
+    {
+        if (total >= 0)
+            out = sdscatprintf(out, "[lines %" PRId64 "-%" PRId64 " of %" PRId64 "%s]\n", offset,
+                               offset + taken - 1, total, line_cut ? ", cut at 64 KiB" : "");
+        else
+            out = sdscatprintf(out, "[lines %" PRId64 "-%" PRId64 "%s]\n", offset, offset + taken - 1,
+                               line_cut ? ", cut at 64 KiB" : "");
+    }
     out = sdscatlen(out, body, body_len);
 
     /* How to fetch the rest -- worth saying only when something is left. */
     if (line_cut)
         out = sdscat(out, "\n[that line is longer than 64 KiB and was cut]\n");
-    else if (!whole && (offset + taken - 1) < total)
+    else if (!whole && has_more)
         out = sdscatprintf(out, "\n[more lines follow: pass offset=%" PRId64 " to continue]\n", offset + taken);
     return out;
 }
@@ -370,7 +381,8 @@ sds edc_fs_read_file_window(const char *p, size_t len, int64_t offset, int64_t l
         body_len = EDC_READ_MAX_BYTES;
 
     const bool whole = (offset == 1) && (taken == total) && (stop == len) && !line_cut;
-    return edc_fs_format_file_window(p + start, body_len, offset, taken, total, line_cut, whole);
+    const bool has_more = (offset + taken - 1) < total;
+    return edc_fs_format_file_window(p + start, body_len, offset, taken, total, line_cut, whole, has_more);
 }
 
 /* Read through the STREAMING window, so the file's size stops being a limit.
@@ -393,13 +405,18 @@ static sds edc_tool_read_file_io(struct fs_job *job, EdcError **error)
     int64_t taken = 0;
     int64_t total = 0;
     bool line_cut = false;
+    bool at_eof = false;
+    /* want_total = false: the pass stops once the window is full. Asking for the file's line count
+     * would make one page of a large file cost a scan of the whole file, which is the trade the
+     * paging exists to avoid -- the marker simply omits "of N" when the count is unknown. */
     sds body = edc_file_read_line_window(job->safe_path, offset, limit, EDC_READ_MAX_BYTES, &taken, &total,
-                                         &line_cut, error);
+                                         &line_cut, false, &at_eof, error);
     if (!body)
         return NULL;
 
     /* An empty file, or an offset past the end. Saying so beats an empty reply: the model can act
-     * on "the file has 5 lines" and cannot act on nothing. */
+     * on "the file has 5 lines" and cannot act on nothing. Both cases reach EOF, so the count is
+     * known even though want_total was false. */
     if (taken == 0 || total == 0)
     {
         sds msg = sdscatprintf(sdsempty(), "[no line %" PRId64 ": the file has %" PRId64 " line(s)]\n",
@@ -414,8 +431,13 @@ static sds edc_tool_read_file_io(struct fs_job *job, EdcError **error)
     if (offset == 1)
         body = edc_fs_strip_bom_for_tool(body, edc_platform_bom_is_metadata(), NULL);
 
-    const bool whole = (offset == 1) && (taken == total) && !line_cut;
-    sds out = edc_fs_format_file_window(body, sdslen(body), offset, taken, total, line_cut, whole);
+    /* Two different questions, and conflating them is a bug I made once: at_eof says the READ pass
+     * reached the end of the file, has_more says the WINDOW is not the last page. A 5-line file read
+     * from offset 2 with limit 2 finishes at EOF and still has lines 4-5 after the window. */
+    const bool whole = (offset == 1) && (total >= 0) && (taken == total) && !line_cut;
+    const bool has_more = (total >= 0) ? (offset + taken - 1) < total : true; /* unknown count = there was more */
+    (void)at_eof; /* the count above already came from it */
+    sds out = edc_fs_format_file_window(body, sdslen(body), offset, taken, total, line_cut, whole, has_more);
     sdsfree(body);
     return out;
 }

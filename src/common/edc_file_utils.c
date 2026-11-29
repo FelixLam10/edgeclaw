@@ -126,7 +126,8 @@ sds edc_file_read_capped(const char *path, size_t max_bytes, size_t *out_size, E
 #define EDC_READ_CHUNK ((size_t)64 * 1024)
 
 sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
-                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, EdcError **error)
+                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, bool want_total,
+                              bool *out_at_eof, EdcError **error)
 {
     if (out_taken)
         *out_taken = 0;
@@ -134,6 +135,8 @@ sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, s
         *out_total = 0;
     if (out_line_cut)
         *out_line_cut = false;
+    if (out_at_eof)
+        *out_at_eof = false;
     if (offset < 1)
         offset = 1;
     if (limit <= 0)
@@ -151,6 +154,9 @@ sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, s
         return NULL;
     }
     const bool is_dir = (stat_req.statbuf.st_mode & S_IFDIR) != 0;
+    /* Kept to tell "the window happened to end at the file's end" from "there is more": the bytes
+     * consumed so far against this size answers it without reading one byte further. */
+    const uint64_t file_size = (uint64_t)stat_req.statbuf.st_size;
     uv_fs_req_cleanup(&stat_req);
     if (is_dir)
     {
@@ -173,9 +179,11 @@ sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, s
     int64_t lineno = 1;        /* the line the next byte belongs to */
     int64_t taken = 0;         /* complete lines in |window| */
     bool line_capped = false;  /* this line already exceeds max_bytes; stop buffering it */
-    bool closed = false;       /* the window took what it can; only counting remains */
+    bool closed = false;       /* the window took what it can */
     bool cut = false;
     bool failed = false;
+    bool at_eof = false;       /* the read loop reached the end of the file */
+    uint64_t consumed = 0;     /* bytes handed over by the reader so far */
 
     if (!chunk)
     {
@@ -189,6 +197,11 @@ sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, s
 
     for (;;)
     {
+        /* The window is complete. Without a total to count there is nothing left to read: this is
+         * what keeps a page of a huge file O(window) instead of O(file). */
+        if (closed && !want_total)
+            break;
+
         uv_buf_t buf = uv_buf_init(chunk, (unsigned int)EDC_READ_CHUNK);
         const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &buf, 1, -1, NULL);
         if (got < 0)
@@ -200,7 +213,11 @@ sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, s
         }
         uv_fs_req_cleanup(&req);
         if (got == 0)
+        {
+            at_eof = true;
             break;
+        }
+        consumed += (uint64_t)got;
 
         for (ssize_t i = 0; i < got; i++)
         {
@@ -284,12 +301,21 @@ sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, s
         return NULL;
     }
 
+    /* The chunk we closed in was read whole, so "consumed == the file's size" means the window ends
+     * at the end of the file: the count is then exact even though the pass stopped early. That keeps
+     * "of N" for every file small enough to fit the window, and costs nothing. */
+    if (!at_eof && consumed >= file_size)
+        at_eof = true;
+
     if (out_taken)
         *out_taken = taken;
     if (out_total)
-        *out_total = lineno - 1;
+        /* -1 = "stopped early, the count is unknown", which is not the same as 0 lines. */
+        *out_total = at_eof ? lineno - 1 : -1;
     if (out_line_cut)
         *out_line_cut = cut;
+    if (out_at_eof)
+        *out_at_eof = at_eof;
     return window;
 }
 
