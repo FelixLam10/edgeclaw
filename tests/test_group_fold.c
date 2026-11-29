@@ -258,6 +258,14 @@ static void test_prompt_and_due(void)
               "ctx == window - reserve → 还没过线");
         CHECK(edc_group_fold_due(group, cfg_win(cfg, (int)ctx + EDC_FOLD_RESERVE_TOKENS - 1)),
               "ctx 超过 window - reserve → 折");
+
+        /* An archived group is never auto-folded, even when the window says due.
+         * Retirement means its history must not spawn new background work. */
+        int tight = (int)ctx + EDC_FOLD_RESERVE_TOKENS - 1;
+        edc_task_group_set_archived(group, true);
+        CHECK(!edc_group_fold_due(group, cfg_win(cfg, tight)), "archived group → 不自动折");
+        edc_task_group_set_archived(group, false);
+        CHECK(edc_group_fold_due(group, cfg_win(cfg, tight)), "restored group → 恢复可折");
     }
 
     fold_test_set_memory(session, group, "# Old memory\n- something remembered");

@@ -191,8 +191,6 @@ static void test_reject_and_named()
     CHECK(cs.set[EDC_CS_WARN] && cs.rgb[EDC_CS_WARN] == 0xabcdef, "hi! link resolves (bang handled)");
 
     CHECK(!edc_colorscheme_path("/home/u/.edgeclaw", "../escape", nullptr, 0), "path traversal refused");
-    char name[8];
-    CHECK(!edc_colorscheme_install("/x", "/no/such/file.vim", name, sizeof(name), nullptr, 0), "missing source refused");
 }
 
 static void test_parse_branches()
@@ -295,23 +293,11 @@ static void test_error_paths()
           "parse_file: unparseable file rejected");
     CHECK(std::strstr(err, "no usable highlight groups") != nullptr, "parse_file: explains unsupported theme");
 
-    // install bad args and non-regular source.
-    char installed[128] = {0};
-    CHECK(!edc_colorscheme_install(nullptr, "x", installed, sizeof(installed), err, sizeof(err)),
-          "install: NULL home rejected");
-    CHECK(!edc_colorscheme_install(home.c_str(), nullptr, installed, sizeof(installed), err, sizeof(err)),
-          "install: NULL source rejected");
-    CHECK(!edc_colorscheme_install(home.c_str(), home.c_str(), installed, sizeof(installed), err, sizeof(err)),
-          "install: directory source rejected");
-    CHECK(err[0] != '\0', "install: error message written");
-    CHECK(!edc_colorscheme_install(home.c_str(), cs_tmp_path("edc_cs_errors/lua.vim").c_str(), installed,
-                                   sizeof(installed), err, sizeof(err)),
-          "install: unparseable source rejected");
 }
 
-static void test_install_list_load()
+static void test_list_load_path()
 {
-    std::printf("  dir: install -> list -> load -> path guard\n");
+    std::printf("  dir: list -> load -> path guard\n");
     /* Bazel gives every test its own TEST_TMPDIR on every platform. Hardcoding
      * "/tmp/..." fails on Windows, where that is "\\tmp" on the current drive
      * and _mkdir() cannot create the parent. */
@@ -319,27 +305,20 @@ static void test_install_list_load()
     const std::string colors = cs_tmp_path("edc_cs_home/colors");
     cs_mkdir(home);      /* TEST_TMPDIR exists; create home then its colors child */
     cs_mkdir(colors);
-    const std::string src = cs_tmp_path("edc_cs_source.vim");
-    writefile(src, "hi Normal guifg=#abcdef guibg=#101010\nhi Keyword guifg=#123456\n");
-
-    char installed[128] = {0};
-    char err[256] = {0};
-    CHECK(edc_colorscheme_install(home.c_str(), src.c_str(), installed, sizeof(installed), err, sizeof(err)),
-          "install succeeded");
-    CHECK(std::string(installed) == "edc_cs_source", "name from basename");
+    /* Themes are placed in colors/ by the agent; list/load only read from there. */
+    writefile(colors + "/sample.vim", "hi Normal guifg=#abcdef guibg=#101010\nhi Keyword guifg=#123456\n");
 
     size_t n = edc_colorscheme_list(home.c_str(), nullptr, nullptr);
     CHECK(n == 1, "one theme listed");
 
     edc_colorscheme loaded;
-    CHECK(edc_colorscheme_load(home.c_str(), installed, &loaded), "load installed theme");
+    CHECK(edc_colorscheme_load(home.c_str(), "sample", &loaded), "load theme");
     CHECK(loaded.set[EDC_CS_TEXT] && loaded.rgb[EDC_CS_TEXT] == 0xabcdef, "loaded fg correct");
 
     CHECK(!edc_colorscheme_load(home.c_str(), "does-not-exist", &loaded), "missing theme refused");
     CHECK(!edc_colorscheme_load(home.c_str(), "off", &loaded), "off is not a file");
 
-    ::remove((colors + "/edc_cs_source.vim").c_str());
-    ::remove(src.c_str());
+    ::remove((colors + "/sample.vim").c_str());
 }
 
 static void test_syntax_palette()
@@ -401,7 +380,7 @@ int main()
     test_parse_branches();
     test_error_paths();
     test_reject_and_named();
-    test_install_list_load();
+    test_list_load_path();
     if (g_fail)
     {
         std::printf("%d checks failed\n", g_fail);

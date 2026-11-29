@@ -680,14 +680,6 @@ bool edc_colorscheme_dir(const char *edc_home, char *buf, size_t cap)
     return n > 0 && (size_t)n < cap;
 }
 
-bool edc_colorscheme_ensure_dir(const char *edc_home)
-{
-    char dir[1024];
-    if (!edc_colorscheme_dir(edc_home, dir, sizeof(dir)))
-        return false;
-    return edc_dir_create_with_parents(dir, 0700, NULL);
-}
-
 bool edc_colorscheme_path(const char *edc_home, const char *name, char *buf, size_t cap)
 {
     /* Reject anything that could escape the directory before it reaches a path. */
@@ -778,98 +770,4 @@ bool edc_colorscheme_load(const char *edc_home, const char *name, struct edc_col
     if (!edc_colorscheme_path(edc_home, name, path, sizeof(path)))
         return false;
     return edc_colorscheme_parse_file(path, out, NULL, 0);
-}
-
-bool edc_colorscheme_install(const char *edc_home, const char *src_path, char *out_name, size_t name_cap, char *err,
-                             size_t err_cap)
-{
-    if (!edc_home || !src_path || !out_name || name_cap == 0)
-    {
-        cs_set_err(err, err_cap, "bad argument");
-        return false;
-    }
-    if (!edc_file_is_regular(src_path))
-    {
-        cs_set_err(err, err_cap, "source is not a regular file");
-        return false;
-    }
-
-    /* Derive a safe name from the source's basename. */
-    const char *slash = strrchr(src_path, '/');
-#ifdef _WIN32
-    const char *bslash = strrchr(src_path, '\\');
-    if (bslash && (!slash || bslash > slash))
-        slash = bslash;
-#endif
-    const char *base = slash ? slash + 1 : src_path;
-    size_t len = strlen(base);
-    if (len > 4 && cs_ieq(base + len - 4, ".vim"))
-        len -= 4;
-    if (len == 0 || len >= EDC_CS_MAX_NAME)
-    {
-        cs_set_err(err, err_cap, "bad theme name");
-        return false;
-    }
-    char name[EDC_CS_MAX_NAME];
-    size_t n = 0;
-    for (size_t i = 0; i < len && n + 1 < sizeof(name); i++)
-    {
-        char c = base[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
-            name[n++] = c;
-        else if (c == '.' && n > 0)
-            name[n++] = '_';
-    }
-    name[n] = '\0';
-    if (n == 0)
-    {
-        cs_set_err(err, err_cap, "bad theme name");
-        return false;
-    }
-
-    /* Read with the same ceiling as the parser, then write into our own dir. */
-    EdcError *error = NULL;
-    sds content = edc_file_read_capped(src_path, EDC_CS_MAX_FILE, NULL, &error);
-    if (!content)
-    {
-        cs_set_err(err, err_cap, error && error->message ? error->message : "cannot read source");
-        if (error)
-            edc_error_free(error);
-        return false;
-    }
-
-    /* Verify it parses before installing -- a theme we cannot use is not an
-     * install success, and the error tells the user why. */
-    struct edc_colorscheme probe;
-    if (!edc_colorscheme_parse(content, (size_t)sdslen(content), &probe))
-    {
-        cs_set_err(err, err_cap, "no usable highlight groups (Vimscript-computed themes are not supported)");
-        sdsfree(content);
-        return false;
-    }
-
-    if (!edc_colorscheme_ensure_dir(edc_home))
-    {
-        cs_set_err(err, err_cap, "cannot create the colors directory");
-        sdsfree(content);
-        return false;
-    }
-    char dst[1200];
-    if (!edc_colorscheme_path(edc_home, name, dst, sizeof(dst)))
-    {
-        cs_set_err(err, err_cap, "bad theme name");
-        sdsfree(content);
-        return false;
-    }
-    if (!edc_file_write_safe(dst, content, (ssize_t)sdslen(content), NULL, &error))
-    {
-        cs_set_err(err, err_cap, error && error->message ? error->message : "cannot write colorscheme");
-        if (error)
-            edc_error_free(error);
-        sdsfree(content);
-        return false;
-    }
-    sdsfree(content);
-    snprintf(out_name, name_cap, "%s", name);
-    return true;
 }

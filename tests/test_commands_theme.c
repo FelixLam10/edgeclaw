@@ -1,4 +1,4 @@
-/* tests/test_commands_theme.c -- /theme list|use|reload|install|off.
+/* tests/test_commands_theme.c -- /theme list|use|reload|off.
  *
  * Drives the real command entry point (edc_commands_handler) through a minimal
  * scheduler, the way test_commands_jobs does. Command replies go nowhere (no
@@ -125,23 +125,9 @@ int main(void)
     drive_command(cfg, sm, sched, "/theme use missing");
     drive_command(cfg, sm, sched, "/theme frobnicate");
     drive_command(cfg, sm, sched, "/theme use");
-    drive_command(cfg, sm, sched, "/theme install");
+    drive_command(cfg, sm, sched, "/theme install"); /* removed command: now an unknown subcommand */
     drive_command(cfg, sm, sched, "/theme reload"); /* no active theme */
     CHECK(cfg->theme == NULL && cfg->theme_rev == rev, "invalid commands are no-ops");
-
-    TEST("/theme install copies a source file and derives its name");
-    char src[1024];
-    snprintf(src, sizeof(src), "%s/source.vim", home);
-    FILE *f = fopen(src, "wb");
-    if (f) { const char *b = "hi Normal guifg=#fff guibg=#000\n"; fwrite(b, 1, strlen(b), f); fclose(f); }
-    char quoted[1200];
-    snprintf(quoted, sizeof(quoted), "/theme install %s", src);
-    drive_command(cfg, sm, sched, quoted);
-    char installed[1024];
-    snprintf(installed, sizeof(installed), "%s/colors/source.vim", home);
-    CHECK(edc_file_exists(installed), "source.vim was installed");
-    drive_command(cfg, sm, sched, "/theme use source");
-    CHECK(cfg->theme && strcmp(cfg->theme, "source") == 0, "installed theme is usable");
 
     printf("test_commands_theme: %d passed, %d failed\n", passed, failed);
     edc_test_store_down(NULL);

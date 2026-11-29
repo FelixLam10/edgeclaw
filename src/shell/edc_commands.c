@@ -409,9 +409,6 @@ static const struct edc_cmd_doc k_cmd_docs[] = {
 
     {"Theme", "/theme list", "list installed vim colorschemes and the active one", NULL},
     {"Theme", "/theme use <name>", "apply an installed colorscheme immediately (no restart)", NULL},
-    {"Theme", "/theme install <path.vim>", "copy a vim colorscheme into ~/.edgeclaw/colors",
-     "Reads the classic Vim `highlight` / `hi` commands only. Themes that compute colours with "
-     "Vimscript (`execute()`, Lua `nvim_set_hl`) are rejected as unparseable."},
     {"Theme", "/theme reload", "re-read the active colorscheme file after you edit it", NULL},
     {"Theme", "/theme off", "restore the built-in dark/light palette", NULL},
 };
@@ -427,7 +424,7 @@ static const struct edc_cmd_doc k_cmd_families[] = {
     {"Task", "/task", "create, inspect and control tasks", NULL},
     {"Session", "/session", "new / switch / list / save / remove sessions, and the session memory", NULL},
     {"Group", "/group", "list groups and their context / fold state", NULL},
-    {"Theme", "/theme", "load and switch vim colorschemes (list/use/install/off)", NULL},
+    {"Theme", "/theme", "load and switch vim colorschemes (list/use/off/reload)", NULL},
     {"General", "/help", "show this list, or one command's detail", NULL},
     {"General", "/whoami", "show the current session, model and foreground task", NULL},
     {"General", "/model", "list / switch / search models", NULL},
@@ -4298,7 +4295,9 @@ static bool edc_commands_handle_jobs(struct edc_config *cfg, struct edc_session_
 
 /* ── /theme: vim colorschemes ──────────────────────────────────────────────
  * Themes live in <edc_home>/colors/<name>.vim. The TUI reads config->theme per
- * frame and hot-applies the palette, so a `use` here needs no restart. */
+ * frame and hot-applies the palette, so a `use` here needs no restart. Themes are
+ * placed there by the agent (give it a Vim colorscheme URL to install), not by a
+ * dedicated command. */
 struct cs_list_sds
 {
     sds text;
@@ -4332,7 +4331,7 @@ static bool edc_commands_handle_theme(struct edc_config *cfg, struct edc_session
             ctx.text = sdscat(ctx.text, "(none)");
         const char *active = cfg->theme ? cfg->theme : "";
         reply = sdscatprintf(ctx.text, "\n\nActive: `%s`\n\n"
-                                       "`/theme use <name>` · `/theme install <path.vim>` · `/theme off`",
+                                       "`/theme use <name>` · `/theme off` · `/theme reload`",
                              active[0] ? active : "built-in");
         /* reply owns ctx.text now */
         edc_commands_reply(to, reply);
@@ -4430,31 +4429,8 @@ static bool edc_commands_handle_theme(struct edc_config *cfg, struct edc_session
         return true;
     }
 
-    if (strcmp(sub, "install") == 0)
-    {
-        if (!*arg)
-        {
-            edc_commands_reply(to, "Usage: `/theme install <path-to.vim>` — copies it into `~/.edgeclaw/colors`.");
-            return true;
-        }
-        char name[128] = {0};
-        char err[256] = {0};
-        if (!edc_colorscheme_install(cfg->edc_home, arg, name, sizeof(name), err, sizeof(err)))
-        {
-            reply = sdscatprintf(sdsempty(), "**Install failed** — %s", err[0] ? err : "unknown error");
-        }
-        else
-        {
-            reply = sdscatprintf(sdsempty(), "**Installed** `%s` from `%s`.\n\n`/theme use %s` to apply it.", name,
-                                 arg, name);
-        }
-        edc_commands_reply(to, reply);
-        sdsfree(reply);
-        return true;
-    }
-
-    reply = sdscatprintf(sdsempty(), "**Unknown theme subcommand** — `%s`. Use `list`, `use`, `off`, `reload` or "
-                                     "`install`.", sub);
+    reply = sdscatprintf(sdsempty(), "**Unknown theme subcommand** — `%s`. Use `list`, `use`, `off` or `reload`.",
+                         sub);
     edc_commands_reply(to, reply);
     sdsfree(reply);
     return true;
