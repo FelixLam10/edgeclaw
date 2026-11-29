@@ -590,6 +590,147 @@ static void test_dir_foreach(void)
         passed++;
 }
 
+/* ── edc_file_read_line_window: the streaming reader ─────────────────────────
+ *
+ * This function was written to let a reader page a file too large to allocate, and its own
+ * comment says why that matters -- "a refusal is what pushes a caller to a shell command, where
+ * the read stops being recorded anywhere". It then sat with no callers and no tests. These pin
+ * its contract before read_file is wired to it, so a later change cannot quietly alter what a
+ * paged read returns. */
+static bool write_window_fixture(const char *path, const char *body)
+{
+    EdcError *error = NULL;
+    const bool ok = edc_file_write(path, body, -1, &error);
+    if (!ok)
+    {
+        fail("write(%s): %s", path, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+    }
+    return ok;
+}
+
+/* One window, then compare the three numbers and the bytes. */
+static void check_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
+                         const char *want_body, int64_t want_taken, int64_t want_total, bool want_cut,
+                         const char *what)
+{
+    EdcError *error = NULL;
+    int64_t taken = -1, total = -1;
+    bool cut = false;
+    sds got = edc_file_read_line_window(path, offset, limit, max_bytes, &taken, &total, &cut, &error);
+    if (!got)
+    {
+        fail("%s: read failed: %s", what, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    if (!want_body || strcmp(got, want_body) != 0)
+        fail("%s: body = \"%.60s\", want \"%.60s\"", what, got, want_body ? want_body : "(null)");
+    else
+        passed++;
+
+    if (taken != want_taken)
+        fail("%s: taken = %lld, want %lld", what, (long long)taken, (long long)want_taken);
+    else
+        passed++;
+
+    if (total != want_total)
+        fail("%s: total = %lld, want %lld", what, (long long)total, (long long)want_total);
+    else
+        passed++;
+
+    if (cut != want_cut)
+        fail("%s: line_cut = %d, want %d", what, (int)cut, (int)want_cut);
+    else
+        passed++;
+
+    sdsfree(got);
+}
+
+static void test_read_line_window(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "window"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+    snprintf(path, sizeof(path), "%s%clines.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "one\ntwo\nthree\nfour\nfive\n"))
+        return;
+
+    /* The whole file: every line, and the trailing newline does not open a sixth. */
+    check_window(path, 1, 0, 0, "one\ntwo\nthree\nfour\nfive\n", 5, 5, false, "all lines");
+
+    /* A limit stops the window on a line boundary; the total still counts the rest. */
+    check_window(path, 2, 2, 0, "two\nthree\n", 2, 5, false, "offset 2, limit 2");
+
+    /* offset is 1-based and clamped, not an error, when it is 0 or negative. */
+    check_window(path, 0, 1, 0, "one\n", 1, 5, false, "offset 0 clamps to 1");
+    check_window(path, -5, 1, 0, "one\n", 1, 5, false, "a negative offset clamps to 1");
+
+    /* Past the end: no lines, but the total is still reported so a caller can explain it. */
+    check_window(path, 99, 0, 0, "", 0, 5, false, "an offset past the end");
+
+    /* The byte budget ends the window at the previous boundary -- never mid-line. */
+    check_window(path, 1, 0, 8, "one\ntwo\n", 2, 5, false, "an 8-byte budget takes two lines");
+
+    /* A single line longer than the whole budget: cut inside it, and SAID so (line_cut), so a
+     * caller can tell "the line ended" from "we stopped reading it". 2 bytes cannot hold "one". */
+    check_window(path, 1, 0, 2, "on", 1, 5, true, "a 2-byte budget cuts inside the first line");
+
+    /* No trailing newline: the last line is a line all the same. */
+    snprintf(path, sizeof(path), "%s%cnoeol.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "alpha\nbeta"))
+        return;
+    check_window(path, 1, 0, 0, "alpha\nbeta", 2, 2, false, "a file without a trailing newline");
+
+    /* An empty file: no lines at all, which is how a caller tells it apart from one line of "". */
+    snprintf(path, sizeof(path), "%s%cempty.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, ""))
+        return;
+    check_window(path, 1, 0, 0, "", 0, 0, false, "an empty file");
+
+    /* A directory is refused with a message that names the path, not a confusing errno. */
+    error = NULL;
+    sds dir_read = edc_file_read_line_window(root, 1, 0, 0, NULL, NULL, NULL, &error);
+    if (dir_read || !error)
+        fail("reading a directory should fail with an error");
+    else if (!strstr(error->message, "directory"))
+        fail("the message should say it is a directory: %s", error->message);
+    else
+        passed++;
+    if (dir_read)
+        sdsfree(dir_read);
+    if (error)
+        edc_error_free(error);
+
+    /* A missing file: an error, never an empty window posing as content. */
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    error = NULL;
+    sds missing = edc_file_read_line_window(path, 1, 0, 0, NULL, NULL, NULL, &error);
+    if (missing)
+    {
+        fail("a missing file must not produce content");
+        sdsfree(missing);
+    }
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+}
+
 int main(void)
 {
     uv_loop_t loop;
@@ -607,6 +748,7 @@ int main(void)
     test_index_query();
     test_normal_form();
     test_dir_foreach();
+    test_read_line_window();
 
     uv_loop_close(&loop);
 
