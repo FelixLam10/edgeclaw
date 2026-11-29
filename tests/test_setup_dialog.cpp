@@ -837,6 +837,8 @@ static void test_a_pasted_url_becomes_the_custom_endpoint_and_every_value_is_typ
     CHECK(Has(model_step, "Model id"), "then the model id, typed rather than picked");
     CHECK(!Has(model_step, "Search models..."),
           "and its placeholder follows the path: a typed id, not a search over a list that is not there");
+    CHECK(!Has(model_step, "type the model id"),
+          "no hint line under the field: it would read as a candidate list that is not there");
     CHECK(Has(model_step, "Step 4/5"), "which is step four");
 
     Text(*f.dialog, "gw-large-1");

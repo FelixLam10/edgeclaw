@@ -666,12 +666,9 @@ bool SetupDialog::OnEvent(::ftxui::Event event)
     }
     else if (step_ == STEP_MODEL && custom_)
     {
-        /* No catalog to pick from: the id is typed, as the endpoint expects it. */
-        body = vbox({
-            field(model_filter_input_),
-            separator() | color(pal.line_dim) | bgcolor(pal.dialog_bg),
-            text("  type the model id the endpoint answers to") | color(pal.text_dim),
-        });
+        /* No catalog to pick from: the id is typed, as the endpoint expects it. Just the
+         * field -- a separator/hint below it would read as a candidate list that isn't there. */
+        body = field(model_filter_input_);
     }
     else if (step_ == STEP_MODEL)
     {
