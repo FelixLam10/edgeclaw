@@ -39,8 +39,8 @@ struct edc_llm_actor_http_req
     struct llm_api_conf *api_conf;
     edc_actor_t *from;
     sds response;
-    sds error;  /* first cause reported by the https client; surfaced on CLOSE */
-    int status; /* HTTP status of the response (0 = no response: transport failure) */
+    sds error;
+    int status;
     void *request_id;
 };
 
@@ -113,7 +113,6 @@ static void edc_llm_actor_on_http_fn(struct edc_https_request *req, int ev, void
     }
     else if (ev == EDC_HTTPS_EVENT_CLOSE)
     {
-        /* The status line is parsed before any body, so by CLOSE it is final. */
         httpreq->status = edc_https_request_get_status(req);
         if (httpreq->response)
         {
@@ -125,8 +124,6 @@ static void edc_llm_actor_on_http_fn(struct edc_https_request *req, int ev, void
         {
             if (httpreq->from)
             {
-                /* The client reports the cause (DNS, timeout, ...) via ERROR and then
-                 * closes without a response; surface it instead of the generic text. */
                 struct edc_llm_actor_resp *resp = edc_llm_actor_resp_new();
                 resp->error = edc_error_new(EDC_ERR_FAILED, "%s",
                                             httpreq->error ? httpreq->error : "LLM API connection closed unexpectedly");
@@ -139,8 +136,6 @@ static void edc_llm_actor_on_http_fn(struct edc_https_request *req, int ev, void
     else if (ev == EDC_HTTPS_EVENT_ERROR)
     {
         log_error("llm actor https error: %s", (const char *)data);
-        /* Keep only the first cause: a failing request reports several, and the
-         * later ones (e.g. "operation canceled") are the least informative. */
         if (!httpreq->error && data)
         {
             httpreq->error = sdsnew((const char *)data);
@@ -148,14 +143,6 @@ static void edc_llm_actor_on_http_fn(struct edc_https_request *req, int ev, void
     }
 }
 
-/* A stored message carries fields that exist for us and for the UI only: the folded-paste
- * `payload`, and a tool-set delta's `tools_added` / `tools_removed` / `toolset_reason` /
- * `pinned` bookkeeping. None of them may travel to the API -- OpenAI rejects unknown message
- * fields with a 400, and a provider that merely ignores them is still charged for the bytes.
- *
- * The list is an ALLOWLIST on purpose: a new store-only field added later is dropped by
- * default instead of silently shipped. A copy is made only when something has to go, so the
- * ordinary message keeps the zero-copy reference path. */
 static const char *const kWireMessageKeys[] = {"role",   "content", "name",
                                                "tool_call_id", "tool_calls", "function_call", "refusal"};
 
@@ -171,7 +158,9 @@ bool edc_llm_wire_key_is_standard(const char *key)
     return false;
 }
 
-/* Does |msg| carry anything that must not go on the wire? */
+/* Store-only fields must not reach the API: the folded-paste `payload` and a tool-set delta's
+ * tools_added / tools_removed / toolset_reason / pinned. OpenAI answers unknown fields with a
+ * 400, and a provider that ignores them still bills the bytes. */
 static bool llm_message_needs_strip(const cJSON *msg)
 {
     const cJSON *child = NULL;
@@ -183,33 +172,17 @@ static bool llm_message_needs_strip(const cJSON *msg)
     return false;
 }
 
-/* Which store-only keys were dropped, accumulated for ONE log line per request.
- *
- * This used to log inside the per-message loop above: a request carries thousands of
- * messages and each one drops `id`/`ts`, so a single request wrote thousands of identical
- * lines -- 3.9 million in one day, 401 MB of log, all saying "dropping 'id'". What the line
- * is trying to say is a property of the MESSAGE SHAPE, not of an individual message, so it
- * only needs saying once per request.
- *
- * Callers reset it per request with llm_wire_report_begin(). */
 static sds g_wire_dropped = NULL;
 
-/* The set is stored as ",key1,key2," -- a comma on BOTH sides of every key. That is what
- * makes a membership test a single strstr(",key,"): the leading comma stops "read" matching
- * inside "xread", and the TRAILING comma stops the last key in the set from needing a special
- * case. (Without the trailing one, appending "ts" to ",id,ts" and then testing ",ts," failed
- * to find it -- the set grew a duplicate on every message, which a 3000-message probe caught.)
- *
- * Empty set is "," (not ""), so appending is always sdscat(key) then sdscat(","). */
+/* Accumulated for ONE log line per request: logging per message wrote millions of identical
+ * lines. The set is stored as ",key1,key2," -- a comma on both sides makes the membership
+ * test a single strstr(",key,"), which cannot match inside another key. */
 static void llm_wire_note_dropped(const char *key)
 {
     if (!key || !*key)
         return;
-    /* Re-seed on EMPTY, not on NULL: llm_wire_report_begin() clears the buffer between
-     * requests, and checking the pointer left the first key of every request appended
-     * without its leading comma (",a" then looked like "a", and the set read back as
-     * "d,id_extra,id" -- the first two characters eaten when the report stripped its
-     * sentinels). */
+    /* Re-seed on EMPTY, not on NULL: the buffer is cleared between requests, so a NULL test
+     * let the first key of every request be appended without its leading comma. */
     if (!g_wire_dropped || sdslen(g_wire_dropped) == 0)
     {
         if (!g_wire_dropped)
@@ -222,24 +195,22 @@ static void llm_wire_note_dropped(const char *key)
     const bool seen = strstr(g_wire_dropped, needle) != NULL;
     sdsfree(needle);
     if (seen)
-        return; /* the same keys repeat on every message: that is the whole point */
+        return;
 
     g_wire_dropped = sdscat(g_wire_dropped, key);
     g_wire_dropped = sdscat(g_wire_dropped, ",");
 }
 
-/* Reset the accumulated set. Called once when a request body is built. */
 static void llm_wire_report_begin(void)
 {
     if (g_wire_dropped)
-        sdsclear(g_wire_dropped); /* back to "", which note_dropped re-seeds with "," */
+        sdsclear(g_wire_dropped);
 }
 
-/* Say it once, if anything was dropped. The set is ",a,b,"; report it as "a,b". */
 static void llm_wire_report_end(void)
 {
     if (!g_wire_dropped || sdslen(g_wire_dropped) <= 2)
-        return; /* just the sentinels: nothing was dropped */
+        return;
     sds shown = sdsnewlen(g_wire_dropped + 1, sdslen(g_wire_dropped) - 2);
     log_debug("llm wire: dropped store-only message key(s) [%s] from every message "
               "(they live in columns, not in the wire copy)",
@@ -261,8 +232,6 @@ static void llm_add_wire_message(cJSON *messages, cJSON *item)
     if (!copy)
         return;
     const cJSON *child = NULL;
-    /* Collect first, delete after: mutating while iterating the same list is how children get
-     * skipped. */
     sds drop = sdsempty();
     cJSON_ArrayForEach(child, copy)
     {
@@ -282,14 +251,9 @@ static void llm_add_wire_message(cJSON *messages, cJSON *item)
     if (names)
         sdsfreesplitres(names, n);
     sdsfree(drop);
-    cJSON_AddItemToArray(messages, copy); /* owned: freed with the body */
+    cJSON_AddItemToArray(messages, copy);
 }
 
-/* OpenAI's automatic prefix cache is sharded by `prompt_cache_key`, so a stable key keeps
- * one conversation's requests on the same shard instead of whichever replica the load
- * balancer picks. Only api.openai.com documents the field: an OpenAI-compatible provider
- * that does not know it may reject the whole request as an unknown argument, and its cache
- * is keyed on content alone, so the field is sent to that host only. */
 static bool llm_url_takes_prompt_cache_key(const char *url)
 {
     return url && strstr(url, "api.openai.com") != NULL;
@@ -307,13 +271,9 @@ static void edc_llm_actor_send_req(edc_actor_t *actor, edc_actor_t *from, struct
     if (req->cache_key && llm_url_takes_prompt_cache_key(state->api_conf.api_url))
         cJSON_AddStringToObject(body, "prompt_cache_key", req->cache_key);
 
-    /* Only a fold's one-shot summary asks for a cap (it has to fit in the fold's
-     * reserve); a normal reply is never capped. */
     if (req->max_tokens > 0)
         cJSON_AddNumberToObject(body, "max_tokens", req->max_tokens);
 
-    /* One request = one report. The dropped-key set is a property of the message shape, so
-     * it is said once here instead of once per message (see llm_wire_note_dropped). */
     llm_wire_report_begin();
 
     cJSON *messages = cJSON_AddArrayToObject(body, "messages");
@@ -331,9 +291,6 @@ static void edc_llm_actor_send_req(edc_actor_t *actor, edc_actor_t *from, struct
 
     llm_wire_report_end();
 
-    /* Absolute tail: runtime system reminders (e.g. the latest todo reminder) -- after
-     * the committed history window and the current turn, right where the model starts
-     * generating, recomputed every request. */
     if (req->tail_parts)
     {
         cJSON *part = NULL;
@@ -345,7 +302,6 @@ static void edc_llm_actor_send_req(edc_actor_t *actor, edc_actor_t *from, struct
         cJSON_AddItemReferenceToObject(body, "tools", req->tools);
     }
 
-    /* diagnostic: log message count by role */
     {
         cJSON *msgs = cJSON_GetObjectItem(body, "messages");
         if (msgs)
@@ -380,8 +336,6 @@ static void edc_llm_actor_send_req(edc_actor_t *actor, edc_actor_t *from, struct
     struct edc_llm_actor_http_req *httpreq =
         edc_llm_actor_http_req_new(actor, body_s, &state->api_conf, from, request_id);
 
-    /* The config holds a BASE url; the request goes to its /chat/completions endpoint
-     * (a url that already ends with it is left as-is). */
     sds url = edc_url_chat_completions(state->api_conf.api_url);
     int connected = url ? edc_https_client_connect(state->client, url, edc_llm_actor_on_http_fn, httpreq) : -1;
     sdsfree(url);
@@ -401,9 +355,6 @@ static void edc_llm_actor_send_req(edc_actor_t *actor, edc_actor_t *from, struct
 
 static UT_icd ut_tool_call_icd = {sizeof(struct edc_llm_chat_tool_call), NULL, NULL, NULL};
 
-/* Read an integer field from a cJSON object; returns 0 when the object or the
- * field is missing or not a number. Token counts can exceed INT_MAX, so the
- * value is taken through `valuedouble` into a 64-bit integer. */
 static int64_t edc_llm_json_int(cJSON *obj, const char *key)
 {
     if (!obj)
@@ -414,11 +365,6 @@ static int64_t edc_llm_json_int(cJSON *obj, const char *key)
     return (int64_t)v->valuedouble;
 }
 
-/* Parse the optional top-level `usage` object into resp->usage. Providers
- * differ on where the cached-prompt count lives: DeepSeek reports
- * `prompt_cache_hit_tokens` at the top level, OpenAI nests it under
- * `prompt_tokens_details.cached_tokens`; accept either. A missing or
- * non-object usage leaves the (already zeroed) struct untouched. */
 static void edc_llm_actor_parse_usage(cJSON *response, struct edc_llm_actor_resp *resp)
 {
     cJSON *usage = cJSON_GetObjectItem(response, "usage");
@@ -438,8 +384,6 @@ static void edc_llm_actor_parse_usage(cJSON *response, struct edc_llm_actor_resp
             resp->usage.cached_tokens = cached;
     }
 
-    /* Some providers omit total_tokens; reconstruct it so consumers that only
-     * read `total` still see a meaningful number. */
     if (resp->usage.total_tokens <= 0)
         resp->usage.total_tokens = resp->usage.prompt_tokens + resp->usage.completion_tokens;
 }
@@ -452,12 +396,6 @@ static bool edc_llm_actor_parse_resp(cJSON *response, struct edc_llm_actor_resp 
     cJSON *choices = cJSON_GetObjectItem(response, "choices");
     if (!choices || !cJSON_IsArray(choices) || cJSON_GetArraySize(choices) == 0)
     {
-        /* No choices = the provider refused the request. It says why in
-         * `error.message` ("This model's maximum context length is 1048576
-         * tokens. However, you requested ..."), and the status says who refused
-         * (400 = bad request / overflow, 429 = rate limit, 401 = auth). Surface
-         * both: the raw-JSON dump that used to go out here hid the two fields
-         * that the error classifier reads, and read terribly. */
         cJSON *err = cJSON_GetObjectItem(response, "error");
         cJSON *emsg = (err && cJSON_IsObject(err)) ? cJSON_GetObjectItem(err, "message") : NULL;
         if (emsg && cJSON_IsString(emsg) && emsg->valuestring)
@@ -479,10 +417,6 @@ static bool edc_llm_actor_parse_resp(cJSON *response, struct edc_llm_actor_resp 
     cJSON *choice = cJSON_GetArrayItem(choices, 0);
     if (!choice)
     {
-        /* Unreachable for a well-formed provider (the size check above already
-         * rejected an empty array), but "return false without setting error" is a
-         * contract violation: the caller prints resp->error->message, so a NULL here
-         * is a segfault with no log line to show for it. Say why instead. */
         char *err_msg = cJSON_Print(response);
         log_error("resp format error choice 0 is null (HTTP %d): %s", http_status, err_msg ? err_msg : "(unprintable)");
         resp->error = edc_error_new(EDC_ERR_INVAL, "resp format choice 0 is null (HTTP %d): %s", http_status,
@@ -657,11 +591,6 @@ static void edc_llm_actor_handle_respone(edc_actor_t *actor, edc_actor_msg_t *ms
     bool ok = edc_llm_actor_parse_resp(body, resp, req->status);
     if (!ok)
     {
-        /* Never dereference resp->error unguarded: every "return false" in the parser
-         * is supposed to set it, and one of them did not -- which turned a provider
-         * quirk into a segfault that logged nothing at all (the crash happened inside
-         * the log call itself). The consumer below is also told, so an unset error
-         * cannot masquerade as a successful-but-empty response. */
         if (!resp->error)
             resp->error = edc_error_new(EDC_ERR_FAILED, "resp parse failed without a reason (HTTP %d)", req->status);
         log_error("parse resp error: %s", resp->error->message);
@@ -702,8 +631,6 @@ static void edc_llm_actor_handler(edc_actor_t *actor, edc_actor_msg_t *msg)
         break;
     }
     case BC_ACTOR_MSG_LLM_SET_CONFIG: {
-        /* Runtime provider update (from the TUI /connect menu). Copy the new
-         * values into this actor's own api_conf; the message owns its payload. */
         edc_llm_actor_state_t *state = actor->state;
         struct edc_llm_api_conf_update *u = msg->data;
         if (u)
@@ -803,10 +730,6 @@ void edc_llm_actor_resp_free(struct edc_llm_actor_resp *resp)
 edc_actor_t *edc_llm_actor_new(struct edc_config *config)
 {
     edc_llm_actor_state_t *state = g_new0(edc_llm_actor_state_t, 1);
-    /* Deep copy: the actor owns its own provider settings. A shallow struct
-     * copy would share the sds pointers with config->llm_api_conf, so when the
-     * app frees/replaces the config strings (runtime /connect) the actor's
-     * copy dangles and the next sdsfree() double-frees -> abort(). */
     state->api_conf.model = config->llm_api_conf.model ? sdsdup(config->llm_api_conf.model) : NULL;
     state->api_conf.api_key = config->llm_api_conf.api_key ? sdsdup(config->llm_api_conf.api_key) : NULL;
     state->api_conf.api_url = config->llm_api_conf.api_url ? sdsdup(config->llm_api_conf.api_url) : NULL;

@@ -1,21 +1,7 @@
-﻿/* The frontend's C-safe surface -- split out of `edc_app.c` (2026-09-16).
- *
- * These functions are NOT the root's business: they are the projection onto the
- * C++ <-> C boundary --
- *   - `edc_app_message_*`: message fields are sds and C++ cannot include those
- *     headers, so the read-only window lives here;
- *   - string readers: same reason (sds -> caller buffer);
- *   - a few things the frontend does: send input / request a snapshot / register
- *     an adapter / write its own files.
- * They used to live in tui's `edc_c_bridge` (moved into app by 4f26487), now their
- * own `//src/app:api` -- one rule: no business logic here, only projection.
- *
- * The only parameter is an opaque `struct edc_app *`: this file does not touch its
- * fields, reading only through the `edc_app_config()` / `edc_app_channel_actor()`
- * accessors (`app->` appears 0 times), so `struct edc_app` stays defined only in
- * `edc_app.c`.
- *
- * C++-safe (`edc_api.h` and `edc_app.h` share the rule: include no sds header). */
+﻿
+/* The frontend's projection onto the C++ <-> C boundary: message fields, string readers, and
+ * the few things the frontend does. No business logic here, only projection; `app->` never
+ * appears -- the config/channel accessors are the only way in. */
 #include "edc_api.h"
 #include "edc_compat.h"
 #include "edc_path.h"
@@ -42,10 +28,6 @@
 #include <string.h>
 #include <sys/stat.h>
 
-/* ── The frontend's read-only window (sds -> plain C types) ────
- * This file is C++-safe (it includes no sds header), so every sds field or
- * C-only detail is converted here. The C++ <-> C boundary belongs to app. */
-
 _Static_assert(EDC_RENDER_MARKDOWN == EDC_APP_RENDER_MARKDOWN,
                "the EDC_APP_RENDER_* mirror in edc_api.h must match edc_render_pref_t");
 
@@ -64,16 +46,11 @@ const char *edc_app_message_highlight_lang(const struct edc_channel_message *mes
     return message ? message->highlight_lang : NULL;
 }
 
-/* The task id that produced this message; NULL when no task did (user input, a
- * snapshot). */
 const char *edc_app_message_task_id(const struct edc_channel_message *message)
 {
     return message ? message->task_id : NULL;
 }
 
-/* Which session the producing task belongs to; NULL when no task did. The
- * frontend uses it to record another session's background output into that
- * session's own transcript. */
 const char *edc_app_message_session_id(const struct edc_channel_message *message)
 {
     return message ? message->session_id : NULL;
@@ -104,14 +81,11 @@ int edc_app_message_is_sys(const struct edc_channel_message *message)
     return message ? message->message_type == EDC_CHANNEL_MESSAGE_SYS_TYPE : 0;
 }
 
-/* The `/task history` reply payload (structured, not SYS text): the frontend
- * renders it as a message history. */
 int edc_app_message_is_task_history(const struct edc_channel_message *message)
 {
     return message ? message->message_type == EDC_CHANNEL_MESSAGE_TASK_HISTORY_TYPE : 0;
 }
 
-/* A pull REPLY: one page of the durable chat log (header = session_id). */
 int edc_app_message_is_interface_feedback(const struct edc_channel_message *message)
 {
     return message ? (message->interface_feedback ? 1 : 0) : 0;
@@ -122,36 +96,26 @@ int edc_app_message_is_chat_bubble_page(const struct edc_channel_message *messag
     return message ? message->message_type == EDC_CHANNEL_MESSAGE_CHAT_BUBBLE_PAGE_TYPE : 0;
 }
 
-/* The mid carried by a MESSAGE_PAYLOAD reply (the message it answers for), or NULL. */
 const char *edc_app_message_mid(const struct edc_channel_message *message)
 {
-    /* A reply names the request it answers in its header; a USER message carries its own
-     * id in `mid`. Both spellings exist because they answer different questions. */
     return message ? message->header : NULL;
 }
 
-/* A pull REPLY: the folded-paste payload of the user message named by the reply's header. */
 int edc_app_message_is_message_payload(const struct edc_channel_message *message)
 {
     return message ? message->message_type == EDC_CHANNEL_MESSAGE_MESSAGE_PAYLOAD_TYPE : 0;
 }
 
-/* A pull REPLY: the content is task-tree snapshot JSON to parse, never rendered as
- * chat text. */
 int edc_app_message_is_task_snapshot(const struct edc_channel_message *message)
 {
     return message ? message->message_type == EDC_CHANNEL_MESSAGE_TASK_SNAPSHOT_TYPE : 0;
 }
 
-/* An EVENT: "some session's tree changed" (id + reason only, no tree). */
 int edc_app_message_is_task_tree_changed(const struct edc_channel_message *message)
 {
     return message ? message->message_type == EDC_CHANNEL_MESSAGE_TASK_TREE_CHANGED_TYPE : 0;
 }
 
-/* A fact the sender declares: whether this output came from its own session's
- * active task. The display gate lives in the frontend, which decides from the
- * session it is showing. */
 int edc_app_message_from_active_task(const struct edc_channel_message *message)
 {
     return (message && message->from_active_task) ? 1 : 0;
@@ -159,11 +123,8 @@ int edc_app_message_from_active_task(const struct edc_channel_message *message)
 
 int edc_app_message_render_pref(const struct edc_channel_message *message)
 {
-    /* Returns EDC_APP_RENDER_PLAIN/MARKDOWN; PLAIN when the sender did not declare. */
     return message ? (int)message->render_pref : EDC_APP_RENDER_PLAIN;
 }
-
-/* ── Config / session string readers (sds -> caller buffer) ──── */
 
 static bool copy_sds_into(const sds value, char *buf, size_t cap)
 {
@@ -262,8 +223,6 @@ int edc_app_config_context_window(const struct edc_app *app)
     return cfg ? cfg->context_window : 0;
 }
 
-/* ── Model catalog: pure projection of edc_models (see edc_api.h) ── */
-
 size_t edc_app_models_providers(void)
 {
     return edc_models_provider_count();
@@ -312,7 +271,6 @@ int edc_app_models_model_is_chat(const char *model_id)
     return edc_models_is_chat_model(model_id);
 }
 
-/* The command surface, straight from the shell's table (static data, no app). */
 size_t edc_app_cmd_count(void)
 {
     return edc_commands_doc_count();
@@ -351,8 +309,6 @@ const char *edc_app_shell_option_brief(size_t index)
     return edc_cmd_shell_option_brief(index);
 }
 
-/* The prompt templates under <workspace>/prompts/, as "<name>\t<description>" lines.
- * The frontend's completion popup offers `/prompt <name>`, so it needs the names. */
 size_t edc_app_prompts(const struct edc_app *app, const char *workdir, char *buf, size_t cap)
 {
     if (buf && cap > 0)
@@ -361,9 +317,6 @@ size_t edc_app_prompts(const struct edc_app *app, const char *workdir, char *buf
     if (!cfg || !cfg->workspace)
         return 0;
 
-    /* Every resource root, ours first -- so a template kept in another tool's directory is
-     * offered by the completion popup without being moved. The project roots come from the
-     * displayed session's directory. */
     UT_array *roots = edc_resource_dirs(cfg, workdir);
     UT_array *prompts = edc_prompts_list_roots(roots, cfg);
     edc_resource_dirs_free(roots);
@@ -400,9 +353,6 @@ int edc_app_mention_exists(struct edc_app *app, const char *workdir, const char 
     if (!cfg)
         return 0;
 
-    /* The mention pass's OWN resolution: relative to the session's directory, through the
-     * sandbox. That is what makes the colour honest -- a path the pass would refuse must not
-     * wear the mark that says "this reference is real". */
     EdcError *error = NULL;
     sds safe = edc_sandbox_verify_path_at(cfg, (workdir && workdir[0]) ? workdir : NULL, path, false, &error);
     if (!safe)
@@ -425,17 +375,8 @@ size_t edc_app_file_candidates(struct edc_app *app, const char *workdir, const c
     if (!cfg)
         return 0;
 
-    /* Which directory to list: the SESSION's bound directory, and nothing else. The list is
-     * what the user is working in -- it is not a permission check, so the rw/ro lists are
-     * not applied (they say what the model may touch, and a session is allowed to be bound
-     * to a repository outside them; the tools refuse individual reads at their own layer).
-     * Applying them here made the picker come up empty for exactly those sessions. The deny
-     * list still applies, the same rule the prompt/skill readers use.
-     *
-     * An unbound session falls back to the LAUNCH directory (edc_cwd()), which is what
-     * every other "where am I" answer in the app uses (edc_resource_dirs walks up from
-     * there). Falling back to cfg->workspace was wrong: that is the agent's own data
-     * directory, not the project the person is looking at. */
+    /* The rw/ro lists do NOT apply here -- this is what the user is looking at, not a
+     * permission check. The deny list does, as for every other reader. */
     sds fallback = NULL;
     const char *root = (workdir && workdir[0]) ? workdir : NULL;
     if (!root)
@@ -445,7 +386,7 @@ size_t edc_app_file_candidates(struct edc_app *app, const char *workdir, const c
     }
 
     struct edc_path_rules rules = {
-        .root = NULL, /* a listing root: no containment boundary above it */
+        .root = NULL,
         .refuse_symlink = false,
         .deny_paths = cfg->enable_sandbox ? cfg->sandbox_deny_paths : NULL,
     };
@@ -453,8 +394,7 @@ size_t edc_app_file_candidates(struct edc_app *app, const char *workdir, const c
     sds safe = edc_path_guard_resolve(&rules, root, &error);
     if (!safe)
     {
-        /* A directory that cannot be resolved is worth one line in the log: otherwise the
-         * popup simply never opens and nothing says why. */
+        /* Logged, or the popup silently never opens. */
         log_warn("file candidates: cannot list '%s': %s", root, error && error->message ? error->message : "?");
         if (error)
             edc_error_free(error);
@@ -514,7 +454,6 @@ size_t edc_app_skills(const struct edc_app *app, const char *workdir, char *buf,
     return count;
 }
 
-/* The frontend's command history file (`<bc_home>/.tui_history`). */
 bool edc_app_history_path(char *buf, size_t cap)
 {
     if (!buf || cap == 0)
@@ -536,10 +475,6 @@ bool edc_app_history_path(char *buf, size_t cap)
     return ok;
 }
 
-/* ── A few things the frontend does ─────────────────────────── */
-
-/* Register the frontend as the ONLY channel adapter: every on-screen message
- * reaches |on_send|. */
 void edc_app_channel_adapter_init(struct edc_app *app, void *instance,
                                   void (*on_send)(void *, struct edc_channel_message *))
 {
@@ -549,8 +484,6 @@ void edc_app_channel_adapter_init(struct edc_app *app, void *instance,
     edc_channel_adapter_init(channel, instance, on_send);
 }
 
-/* Send a user input. |session_id| names the session it belongs to (the task it
- * spawns lands there). NULL/"" = unspecified, the store picks the default. */
 static void send_user_message_impl(struct edc_app *app, const char *session_id, const char *content,
                                    const char *payload_json, const char *mid)
 {
@@ -558,21 +491,18 @@ static void send_user_message_impl(struct edc_app *app, const char *session_id, 
     if (!channel)
         return;
 
-    /* Text-layer passes: the one place every user input is finalized, so a folded paste
-     * and a typed line cannot diverge -- the queue below only ever carries final text. */
     struct edc_payload *payload = edc_payload_from_json(payload_json);
-    sds final_text = edc_text_passes_run(content, payload); /* sds == char* */
+    sds final_text = edc_text_passes_run(content, payload);
 
     struct edc_channel_message *message =
         edc_channel_message_new(edc_channel_adapter, EDC_CHANNEL_MESSAGE_USER_TYPE, final_text);
-    message->payload = payload; /* NULL when nothing was folded */
+    message->payload = payload;
     if (mid && *mid)
         message->mid = sdsnew(mid);
     if (session_id && *session_id)
         message->session_id = sdsnew(session_id);
 
     edc_channel_actor_state_t *state = channel->state;
-    /* Boundary translation: core does not know channel messages (edc_channel_actor.h). */
     edc_actor_msg_t *actor_msg =
         edc_actor_msg_new(BC_ACTOR_MSG_CHANNEL_RECV, channel, NULL, edc_channel_input_new(message),
                           (edc_actor_data_free_fn)edc_channel_input_free);
@@ -585,6 +515,7 @@ void edc_app_send_user_message(struct edc_app *app, const char *session_id, cons
     send_user_message_impl(app, session_id, content, payload_json, mid);
 }
 
+/* The channel actor persists before displaying, so the stored bytes are the rendered bytes. */
 void edc_app_publish_bubble(struct edc_app *app, const char *session_id, const char *kind, const char *content)
 {
     edc_actor_t *channel = edc_app_channel_actor(app);
@@ -597,25 +528,20 @@ void edc_app_publish_bubble(struct edc_app *app, const char *session_id, const c
     else if (kind && strcmp(kind, "sys") == 0)
         type = EDC_CHANNEL_MESSAGE_SYS_TYPE;
     else
-        return; /* unknown kind: refuse rather than guess a bubble type */
+        return;
 
     struct edc_channel_message *msg =
         edc_channel_message_new(edc_channel_adapter, type, sdsnew(content));
     if (session_id && *session_id)
         msg->session_id = sdsnew(session_id);
-    /* No active task produced this bubble; the TUI's display gate would drop it
-     * otherwise. Mark it as interface feedback so it shows on the current tab. */
     msg->interface_feedback = true;
 
-    /* BC_ACTOR_MSG_CHANNEL_SEND is the single funnel: the channel actor persists
-     * this bubble to chat_bubbles BEFORE handing it back for display (m109). */
     edc_actor_send(channel,
                    edc_actor_msg_new_sub_type(BC_ACTOR_MSG_CHANNEL_SEND, edc_channel_adapter, NULL, NULL, msg,
                                               (edc_actor_data_free_fn)edc_channel_message_free));
 }
 
-/* Request a task tree (the frontend pulls only the one it displays); built on the
- * scheduler thread and answered as TASK_SNAPSHOT through the channel adapter. */
+/* Answered as a MESSAGE_PAYLOAD message: header = |mid|, content = the payload JSON. */
 void edc_app_request_message_payload(struct edc_app *app, const char *mid)
 {
     edc_actor_t *channel = edc_app_channel_actor(app);
@@ -631,6 +557,7 @@ void edc_app_request_message_payload(struct edc_app *app, const char *mid)
     edc_actor_send(state->observer, msg);
 }
 
+/* Built on the scheduler thread; answered as TASK_SNAPSHOT through the adapter. */
 void edc_app_request_task_snapshot(struct edc_app *app, const char *session_id)
 {
     edc_actor_t *channel = edc_app_channel_actor(app);
@@ -647,6 +574,7 @@ void edc_app_request_task_snapshot(struct edc_app *app, const char *session_id)
     edc_actor_send(state->observer, msg);
 }
 
+/* The store lives on the scheduler thread, so the UI asks and waits for CHAT_BUBBLE_PAGE. */
 void edc_app_request_chat_bubble_page(struct edc_app *app, const char *request_json)
 {
     edc_actor_t *channel = edc_app_channel_actor(app);
@@ -657,8 +585,6 @@ void edc_app_request_chat_bubble_page(struct edc_app *app, const char *request_j
     if (!state || !state->observer)
         return;
 
-    /* strdup/free rather than sds: the message data is an opaque byte buffer as
-     * far as the actor is concerned, and the C++ side cannot include sds.h. */
     char *tag = strdup(request_json);
     if (!tag)
         return;
@@ -680,12 +606,6 @@ bool edc_app_ensure_parent_dir(struct edc_app *app, const char *path)
         return false;
     }
 
-    /* Must stay under the workspace: everything written here is the frontend's own.
-     * Whole-segment and separator/case aware (edc_path_is_within): a raw
-     * strncmp(parent, root, strlen(root)) also accepted "<workspace>-evil" as inside, and
-     * compared a backslash path against a slash root as different on Windows. Both sides
-     * are resolved first when they exist; a parent that does not exist yet is the usual
-     * case here (this call is what creates it), so it is compared as given. */
     const struct edc_config *cfg = edc_app_config(app);
     const char *root = cfg ? cfg->workspace : NULL;
     bool ok = false;
@@ -693,6 +613,8 @@ bool edc_app_ensure_parent_dir(struct edc_app *app, const char *path)
     {
         char *parent_real = realpath(parent, NULL);
         char *root_real = realpath(root, NULL);
+        /* Whole-segment aware: "<workspace>-evil" is not inside, and Windows separators and
+         * case are handled. A parent that does not exist yet is compared as given. */
         ok = edc_path_is_within(parent_real ? parent_real : parent, root_real ? root_real : root);
         free(parent_real);
         free(root_real);

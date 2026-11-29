@@ -19,28 +19,14 @@
 #include "sds.h"
 #include "utlist_fix.h"
 #include <cJSON.h>
-#include <inttypes.h> /* PRId64 */
+#include <inttypes.h>
 #include <string.h>
 
-/* The per-group declaration set resolver, installed by the assembly root: the registry lives
- * in the toolbox package, which this one must not depend on. NULL = fall back to the
- * process-wide schema array. Declared up here because the request builder (below) reads it. */
+/* Installed by the assembly root, which owns the registry this package must not depend on.
+ * NULL = fall back to the process-wide schema array. */
 static EdcGroupToolsFn g_group_tools = NULL;
 static void *g_group_tools_ctx = NULL;
 
-/* Splice the dependency material INTO the task's own input, IN FRONT of what the user
- * wrote: rewrite the active turn's first user message in place -- so it persists with the
- * turn (no longer a derived block that appears in one request only).
- *
- * Front, not tail: the instruction is written against the material ("summarize the above",
- * "now fix it"), so the material has to be the text the instruction follows. Appending it
- * left the row reading "instruction ... then the thing it refers to", and for a memory-sink
- * material (the curator's group memory) it contradicted the prompt's own "the material
- * above". Order inside the row is: material, blank line, what the user typed -- so the
- * user's own words stay the last thing read (recency) and stay contiguous.
- *
- * Returns false when there is no user message to splice into (an abnormal shape; the caller
- * falls back to a system message so the material is not lost). */
 static bool prepend_to_task_input(struct edc_task *task, const char *block)
 {
     if (!task || !task->active_turn || !block || !*block)
@@ -61,8 +47,6 @@ static bool prepend_to_task_input(struct edc_task *task, const char *block)
         sds joined = sdscatprintf(sdsempty(), "%s%s%s", block, (old && *old) ? "\n\n" : "", old ? old : "");
         cJSON_ReplaceItemInObject(msg, "content", cJSON_CreateString(joined));
         sdsfree(joined);
-        /* The row is the truth: write the edit back at the same position, then drop the
-         * local copy. Skipping this would lose the splice on the next read. */
         edc_msg_append(turn->task_id, turn->turn_ord, i, msg, edc_token_estimate_msg(msg));
         cJSON_Delete(msg);
         return true;
@@ -70,55 +54,25 @@ static bool prepend_to_task_input(struct edc_task *task, const char *block)
     return false;
 }
 
-/* ── LLM request assembly (moved from src/app/edc_app.c) ────
- * This module has one public entry, edc_llm_request_send(); it holds no assembly-root
- * private state:
- *   - kernel-side inputs (group history / fold watermark / deps / active_turn / todo
- *     throttle / config / session store) all come via sched and task;
- *   - outside kernel there are only two, passed in by the assembly root as parameters
- *     (see edc_llm_request.h).
- * Three invariants: does not know struct edc_app / does not know the toolbox / does not
- * depend back on app.
- *
- * {{…}}'s "value semantics" ({{SELF}} / {{LAST}} / {{<id>}}) are a static resolver private to
- * this file, its data source = sched->sessions (the store handle). The shell side does
- * only two things -- recognize the syntax and set has_deferred_vars
- * (edc_shell_parse.c:88 / edc_shell_ast.c:216); the actual substitution is deferred to
- * here because the values come from other tasks' output. */
-
 static sds edc_llm_var_resolver(const char *name, void *user_data)
 {
     struct edc_scheduler *sched = user_data;
     if (!sched)
         return NULL;
 
-    /* {{<digits>}} -> look up by task id (global; lazily activates the owning session if
-     * needed).
-     *
-     * THE ONLY FORM. `{{LAST}}` and `{{SELF}}` were removed, so every name that arrives
-     * here is a digit string: the scanner copies anything else verbatim and never calls
-     * back. `name` still arrives as text because it is cut out of the user's message --
-     * this is the one place a task id is parsed. */
     struct edc_task *t = edc_session_store_resolve_task(sched->sessions, sched,
                                                         (int64_t)strtoll(name, NULL, 10), NULL);
     return (t && t->output) ? sdsdup(t->output) : NULL;
 }
 
-/* ── Callback: send an LLM request ─────────────────────────── */
-
-/* Ensure the group-history slice start does not land on a tool message. OpenAI requires
- * every role=tool message to be preceded by a matching assistant(tool_calls); a window
- * start inside an assistant(tool_calls)+tool sequence orphans the tool message and
- * errors with "Messages with role 'tool' must be a response to a preceding message with
- * 'tool_calls'". Move the start back to the first non-tool message (its assistant),
- * keeping the sequence whole. */
+/* The slice must never start on a role=tool message: OpenAI requires every one of them to be
+ * preceded by its assistant(tool_calls), and an orphan is a 400. Move the start back to the
+ * assistant that opened the sequence. */
 static size_t edc_llm_history_safe_start(struct edc_task_group *group, size_t start,
                                          size_t lower_bound)
 {
     while (start > lower_bound)
     {
-        /* A role lookup, not a load: the whole point of the slot list is that deciding
-         * where to start must not cost a copy of the message. */
         const char *role = edc_task_group_history_role(group, (int)start);
         if (role && strcmp(role, "tool") == 0)
             start--;
@@ -134,37 +88,20 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
     if (!sched || !task || !llm_actor)
         return;
 
-    /* Group-level context: the system part (group memory + system prompt, pristine, no
-     * todo) is assembled by edc_context_append_system_part; the rest is all unfolded
-     * history + task-specific material (dep outputs / {{…}} expansion). The todo reminder
-     * is not in the head -- nor sent every request: it is throttled by
-     * edc_task_llm_request_poke and generated only when EDC_TODO_SYNC_REMIND_GAP requests
-     * have passed without a todowrite, recomputed via edc_context_make_todo_reminder and
-     * appended at the absolute tail (req->tail_system; the llm actor appends after
-     * history + the current turn). */
     cJSON *msgs = cJSON_CreateArray();
 
-    /* A sink = GROUP_MEMORY fold task wants ONE self-contained summary call: the fold
-     * instruction (system) + its own turn (the fold prompt), nothing else. So it does not
-     * use group context -- especially not group history[0]: that slot is not persisted
-     * and would be refilled with the main prompt at load after a restart
-     * (edc_task_group_rebuild_history), loading the summarizer with EdgeClaw's persona /
-     * MEMORY.md / tool instructions it has no tools for. The fold prompt carries all its
-     * corpus and needs no group history. */
+    /* A fold / curation call is ONE self-contained summary: the instruction plus its own
+     * turn. It deliberately skips group context -- history[0] is not persisted and would be
+     * refilled with the main prompt at load, giving the summarizer tools it does not have. */
     const bool is_memory_sink = edc_task_is_memory_sink(task);
 
     sds pristine = NULL;
-    /* The owning session's workdir: when a background session's task resumes, {{cwd}} in
-     * the system prompt must be its own directory (no owner => no directory; do not
-     * guess "the current one"). */
     struct edc_session *own = (task->group && task->group->session) ? task->group->session : NULL;
     const char *workdir = own ? edc_session_get_workdir(own) : NULL;
     if (is_memory_sink)
     {
         cJSON *sys = cJSON_CreateObject();
         cJSON_AddStringToObject(sys, "role", "system");
-        /* A compaction/extraction round shares the curation task's sink and tools, so it
-         * is its own prompt that tells it apart (see edc_session_memory_*_prompt). */
         const char *memo_prompt = edc_session_memory_system_prompt();
         if (task->memo_kind == EDC_MEMO_KIND_COMPACT)
             memo_prompt = edc_session_memory_compact_prompt();
@@ -181,8 +118,6 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
         edc_context_append_system_part(msgs, sched->config, task->group, workdir, &pristine);
     }
 
-    /* The pristine prompt built on the fly when the group has no history: write it back
-     * to group history[0] (shared by all the group's tasks, kept pristine). */
     if (pristine)
     {
         if (task->group)
@@ -190,7 +125,6 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
             cJSON *sys_hist = cJSON_CreateObject();
             cJSON_AddStringToObject(sys_hist, "role", "system");
             cJSON_AddStringToObject(sys_hist, "content", pristine);
-            /* the group system prompt belongs to no task */
             edc_task_group_history_add_owned(task->group, sys_hist);
         }
         sdsfree(pristine);
@@ -201,43 +135,14 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
         const int total = edc_task_group_history_count(task->group);
         const int end = total;
 
-        /* Unfolded-history start: skip the system prompt (slot 0). Folded messages
-         * are not in history -- they are pruned at fold landing (see
-         * edc_task_group_rebuild_history) -- so no watermark arithmetic is needed here.
-         *
-         * This number is a CONSTANT, which makes the two statements below no-ops today:
-         * the clamp cannot fire (the guard above keeps end >= this), and
-         * edc_llm_history_safe_start() returns immediately because the call below passes
-         * the same value as its lower_bound (1 > 1 is false). That is deliberate, not a
-         * leftover: folded messages are pruned rather than kept behind a watermark, so
-         * there is no boundary that could land in the middle of an
-         * assistant(tool_calls)+tool pair.
-         *
-         * They are kept for the day hist_begin stops being 1 -- a spec change that makes
-         * the window start come from a watermark again would make a slice begin on a
-         * role=tool message, and OpenAI rejects that outright ("Messages with role 'tool'
-         * must be a response to a preceding message with 'tool_calls'"). When that
-         * happens, lower_bound must stay 1: lowering it would let the walk step onto slot
-         * 0 and send the system prompt as part of the history.
-         *
-         * tests/test_llm_request.c pins the OUTCOME (no role=tool message ever arrives
-         * without its assistant in front), not this constant -- so it stays green today
-         * and turns into the guard's first real exercise the moment hist_begin moves. */
         size_t hist_begin = 1;
         if (hist_begin > (size_t)end)
             hist_begin = (size_t)end;
         hist_begin = edc_llm_history_safe_start(task->group, hist_begin, 1);
 
-        /* Inject the whole unfolded history [hist_begin, end): the fold uses a
-         * "half" strategy (see edc_group_fold's L1 fold) and compresses only the oldest
-         * half when triggered, so the remaining unfolded messages are exactly the recent
-         * detail the model should see -- inject them all, no truncation. The request
-         * size ceiling comes from config's context_window (fold trigger = window -
-         * reserve; triggering compresses it back).
-         *
-         * ONE query for the range, and the array it returns is moved into `msgs`: this is
-         * the only place the history is ever materialized, and it lives exactly as long as
-         * the request. */
+        /* Unfolded history, injected whole: folded messages are pruned rather than kept
+         * behind a watermark, so what remains is exactly the recent detail. This array is the
+         * only materialization of the history and lives as long as the request. */
         cJSON *hist = edc_task_group_history_msgs(task->group, (int)hist_begin, end);
         if (hist)
         {
@@ -247,13 +152,6 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
         }
     }
 
-    /* Expand deferred {{…}} references in the current turn's user messages.
-     *
-     * THIS RUNS BEFORE THE JOIN SPLICE BELOW, and the order matters. Expansion is for
-     * what the USER typed; a dependency's output is model-generated DATA and its bytes
-     * are final -- the same rule that makes an @file body synthetic (see the skip
-     * below). Splice first and a literal {{LAST}} inside a subtask's result gets
-     * rewritten, persisted, and sent with no notice to anyone. */
     if (task->has_deferred_vars && task->active_turn)
     {
         for (int mj = 0; mj < task->active_turn->msg_count; mj++)
@@ -267,8 +165,6 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
                 cJSON_Delete(msg);
                 continue;
             }
-            /* Pass expansions (an @file's body) are not what the user typed: their
-             * bytes are final. Expanding {{…}} inside them would rewrite the file. */
             cJSON *synthetic = cJSON_GetObjectItem(msg, "synthetic");
             if (synthetic && cJSON_IsTrue(synthetic))
             {
@@ -278,13 +174,6 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
             cJSON *content = cJSON_GetObjectItem(msg, "content");
             if (content && cJSON_IsString(content))
             {
-                /* The error out-param matters: a KNOWN form that cannot be resolved
-                 * ({{LAST}} with no completed task carrying output) makes the whole call
-                 * fail, so this message -- including the references in it that COULD have
-                 * resolved -- is left exactly as typed. That degradation is the right one
-                 * (nothing is lost and the model sees what the user wrote), but it used to
-                 * be silent: the user asked for a substitution, did not get one, and had no
-                 * way to find out. Say so instead. */
                 sds var_err = NULL;
                 sds expanded =
                     edc_shell_expand_vars(content->valuestring, edc_llm_var_resolver, sched, &var_err);
@@ -292,7 +181,6 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
                 {
                     cJSON_ReplaceItemInObject(msg, "content", cJSON_CreateString(expanded));
                     sdsfree(expanded);
-                    /* Persist the expansion: the row is the truth, not this copy. */
                     edc_msg_append(task->active_turn->task_id, task->active_turn->turn_ord, mj, msg,
                                    edc_token_estimate_msg(msg));
                 }
@@ -309,37 +197,19 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
         task->has_deferred_vars = 0;
     }
 
-    /* Inject completed dependency tasks' output (user inputs + final output).
-     *
-     * Collected in dependency order and spliced ONCE: prepending per edge would reverse the
-     * order of the blocks (each one would land in front of the previous).
-     *
-     * AFTER the {{…}} expansion above, deliberately: this text is DATA, so it must not be
-     * in scope when references are substituted. */
     sds material = NULL;
     struct edc_task_dep *dep;
+    /* Spliced ONCE, in dependency order (prepending per edge would reverse it), and AFTER
+     * the {{…}} expansion: a dependency's output is data and must not be substituted into. */
     LL_FOREACH(task->deps, dep)
     {
-        /* Print completed AND cancelled: a voided edge (source terminal) has one field
-         * false and the other true; reading completed alone would misread it as "still
-         * waiting". */
         log_info("send_llm task=%s dep src=%s completed=%d cancelled=%d output=%s", edc_id_str(task->task_id),
                  edc_id_str(dep->source ? dep->source->task_id : 0), dep->completed, dep->cancelled,
                  (dep->source && dep->source->output) ? "yes" : "none");
         if (dep->completed && dep->source && !dep->injected && dep->type == TASK_DEP_JOIN)
         {
-            dep->injected = true; /* already spliced -- the material is in the input, not spliced again */
+            dep->injected = true;
 
-            /* Splice the material INTO the target's own input rather than inserting a
-             * pair of messages into the request. Rewrite the active turn's first user
-             * message in place => it persists with the turn and reads more directly:
-             * "my input carries the subtask's output". (Locality: only a JOIN hung at
-             * birth reaches here -- the target is never driven while the edge is
-             * unsatisfied.)
-             * A memory-type source (fold / curation) has as "input" the whole corpus (a
-             * fold prompt can be hundreds of KB) that says the same thing as its output
-             * => splice only its output (for L2 curation, the just-landed group
-             * memory). */
             if (dep->source->output && *dep->source->output)
             {
                 const bool source_is_memory = edc_task_is_memory_sink(dep->source);
@@ -376,81 +246,47 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
         sdsfree(material);
     }
 
-
-    /* Which tool definitions this request carries:
-     *   - a normal task            -> the full set;
-     *   - SINK_GROUP_MEMORY (fold) -> none (a clean one-shot summary call);
-     *   - SINK_SESSION_MEMORY      -> only the memory tools (the curator searches /
-     *     reads / updates memory and must not be dragged into anything else). */
     cJSON *tools = NULL;
+    /* The new extract's L1 is a one-shot summary, not a tool loop: no tools at all. */
     if (task->memo_kind == EDC_MEMO_KIND_EXTRACT_SUMMARY)
-        tools = NULL; /* L1 of the new extract is a one-shot summary, not a tool loop. */
+        tools = NULL;
     else if (task->sink == EDC_SINK_SESSION_MEMORY)
         tools = memory_schemas;
     else if (!is_memory_sink)
-        /* A normal reply declares the GROUP's set, not the process's: the group is the
-         * conversation, and one conversation must send the same `tools` bytes every turn or
-         * it loses the provider's cached prefix. The resolver is installed by the assembly
-         * root because it needs the registry. */
+        /* The group's set, not the process's: identical `tools` bytes every turn keep the
+         * provider's cached prefix alive. */
         tools = g_group_tools ? g_group_tools(g_group_tools_ctx, task) : tool_schemas;
     struct edc_llm_actor_req *req = edc_llm_actor_req_new(msgs, tools);
-    /* The in-flight turn's messages that still go on the wire: after its folded prefix,
-     * loaded from the store. The request owns the array. */
     if (task->active_turn)
     {
         const int from = task->active_turn->folded_prefix > 0 ? task->active_turn->folded_prefix : 0;
+        /* After the folded prefix; the request owns the array. */
         req->turn_tail = edc_turn_msgs(task->active_turn, from, task->active_turn->msg_count);
     }
-    /* Stable per-group key for the provider's automatic prefix cache: every request of one
-     * conversation then shares a cache shard. Only a normal reply --
-     * a fold or curator call is one-shot and would just take space in someone else's shard. */
     if (!is_memory_sink && task->group && task->group->group_id)
+        /* One conversation, one cache shard. Normal replies only: a one-shot fold would just
+         * take space in someone else's. */
         req->cache_key = sdscatprintf(sdsempty(), "%" PRId64, task->group->group_id);
-    /* The summary's output budget (a): paired with the corpus cap
-     * EDC_FOLD_MAX_CORPUS_TOKENS, keeping a single fold's compression ratio achievable
-     * (<= 4:1). This is the only exception to "requests never send max_tokens". */
     if (is_memory_sink)
+        /* Paired with EDC_FOLD_MAX_CORPUS_TOKENS to keep a fold's ratio achievable. The only
+         * reason a request ever sends max_tokens. */
         req->max_tokens = (task->sink == EDC_SINK_SESSION_MEMORY) ? EDC_SESSION_MEMORY_MAX_TOKENS
                                                                   : EDC_FOLD_SUMMARY_MAX_TOKENS;
-    /* The folded prefix is already excluded: edc_turn_msgs above starts after it. */
     req->history_owned = true;
-    /* Absolute tail: the todo reminder -- no longer every request (avoids nagging); only
-     * generated when EDC_TODO_SYNC_REMIND_GAP requests have passed without a todowrite
-     * (edc_task_llm_request_poke returns true at the threshold and has reset the count).
-     * Two parts: CURRENT TASK SYSTEM STATE + INSTRUCTIONS FOR THIS TURN; a list => rows +
-     * cadence, none => "no list yet" + planning guide. The llm actor appends it after
-     * history + turn, so every request carries the latest state. req owns it and frees it
-     * with the request (a copy; task/group untouched). */
     req->tail_parts = NULL;
     if (!is_memory_sink)
     {
-        /* [0] L2 session-memory notice: entries created/updated since this task last
-         * REALLY read it, one per line (cap 10). A request-time temporary -- written into
-         * no message array, not persisted; the watermark advances after the response via
-         * edc_task_memo_commit (cancel/failure do not advance => resent). No memory
-         * content is resident (the system prompt keeps one constant hint line, see
-         * edc_context.c). */
         struct edc_session *own = (task->group && task->group->session) ? task->group->session : NULL;
         if (own && own->memo)
         {
             uint64_t max_injected = 0;
-            /* TWO channels, chosen by whether this task has ever received an INDEX:
-             *   !memo_baseline_done => send the CATALOGUE ("what exists": id + title,
-             *                          budget-bounded) and let the watermark jump past the
-             *                          events it supersedes.
-             *   otherwise           => send the CHANGE notice (FIFO, priced rows).
-             * They are never mixed: the catalogue is not a change, and a delta is not an
-             * index. Reusing one rendering for both is what made the old notice claim
-             * "共 37 条" above a single line. */
             sds card = NULL;
             if (!task->memo_baseline_done)
             {
-                /* Explicit flag (schema v8), not `memo_seen_seq == 0`: "never received the
-                 * index" and "the change cursor is at 0" are different facts. */
                 card = edc_session_memory_catalogue(own->memo, EDC_SESSION_MEMORY_CATALOGUE_TOKENS);
                 if (card)
                 {
-                    max_injected = own->memo->next_seq; /* the catalogue supersedes the feed */
+                    max_injected = own->memo->next_seq;
                     task->memo_notice_catalogue = true;
                 }
             }
@@ -466,12 +302,10 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
                 if (!req->tail_parts)
                     req->tail_parts = cJSON_CreateArray();
                 cJSON_AddItemToArray(req->tail_parts, sys);
-                task->memo_notice_seq = max_injected; /* promoted to memo_seen_seq only after the response */
+                task->memo_notice_seq = max_injected;
                 sdsfree(card);
             }
         }
-        /* [1] todo reminder (throttled): the cadence for "a user task at work". A summary
-         * call must not get it (again, to keep the fold request byte-comparable). */
         if (edc_task_llm_request_poke(task))
         {
             cJSON *todo = edc_context_make_todo_reminder(task);
@@ -489,16 +323,6 @@ void edc_llm_request_send(struct edc_scheduler *sched, struct edc_task *task, cJ
                                      (edc_actor_data_free_fn)edc_llm_actor_req_free));
 }
 
-/* ── Ports: the request assembler provides `send_llm` ────────
- *
- * How the body is assembled and whom it is posted to is this file's knowledge (see
- * edc_llm_request.h), so "install the port onto the scheduler" is here too -- the
- * provider wires it. The two values the kernel cannot get (tool definitions + the LLM
- * endpoint mailbox) are handed in once at assembly time; every request then leaves from
- * here and the assembly root never appears on a runtime path. Port signatures unchanged.
- *
- * Both values live for the process (created and freed by the assembly root, read at
- * runtime only). */
 static edc_actor_t *g_llm_actor = NULL;
 static cJSON *g_tool_schemas = NULL;
 static cJSON *g_memory_schemas = NULL;
