@@ -156,13 +156,13 @@ int main(void)
             struct hits h = {0, {0}};
             sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
             struct edc_update_service *svc =
-                edc_update_service_start(&loop, g_cert, url, "1.0.0", false, /* delay */ 0, on_found, &h);
+                edc_update_service_start(&loop, g_cert, url, "1.0.0", false, /* delay */ 0, /* interval */ 0, on_found, &h);
             CHECK(svc != NULL, "the service starts");
             pump(&loop, &h, 1, 5000);
             CHECK(h.count == 1, "the callback fires once");
             CHECK(strcmp(h.tag, "v9.9.9") == 0, "and carries the offered tag");
-            pump(&loop, &h, 0, 300); /* the check never repeats */
-            CHECK(h.count == 1, "and only once -- this is not a timer");
+            pump(&loop, &h, 0, 300); /* interval=0: no repeat */
+            CHECK(h.count == 1, "and only once with interval=0");
 
             edc_update_service_stop(svc);
             for (int i = 0; i < 200 && uv_run(&loop, UV_RUN_NOWAIT) != 0; i++)
@@ -196,7 +196,7 @@ int main(void)
             struct hits h = {0, {0}};
             sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
             struct edc_update_service *svc =
-                edc_update_service_start(&loop, g_cert, url, "9.9.9", false, 0, on_found, &h);
+                edc_update_service_start(&loop, g_cert, url, "9.9.9", false, 0, /* interval */ 0, on_found, &h);
             CHECK(svc != NULL, "the service starts");
             pump(&loop, &h, 0, 2000);
             CHECK(h.count == 0, "an install that is already current gets no callback");
@@ -236,7 +236,7 @@ int main(void)
             struct hits h = {0, {0}};
             sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
             struct edc_update_service *svc =
-                edc_update_service_start(&loop, g_cert, url, "1.0.0", false, 0, on_found, &h);
+                edc_update_service_start(&loop, g_cert, url, "1.0.0", false, 0, /* interval */ 0, on_found, &h);
             CHECK(svc != NULL, "the service starts");
             pump(&loop, &h, 0, 2000);
             CHECK(h.count == 0, "a refused request produces no callback");
@@ -272,7 +272,7 @@ int main(void)
             struct hits h = {0, {0}};
             sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
             struct edc_update_service *svc = edc_update_service_start(&loop, g_cert, url, "1.0.0", false,
-                                                                     /* delay */ 3000, on_found, &h);
+                                                                     /* delay */ 3000, /* interval */ 0, on_found, &h);
             CHECK(svc != NULL, "the service starts");
 
             pump(&loop, &h, 0, 400); /* well inside the delay */
@@ -295,20 +295,123 @@ int main(void)
         sdsfree(head_raw);
     }
 
+    printf("\n── the repeating check notices a NEW tag on a later round ──\n");
+    {
+        /* With a non-zero interval the worker runs again. Connection 1 is the first feed
+         * (v9.9.9), connection 2 the asset HEAD, connection 3+ the second feed (v10.0.0). If
+         * the timer did not repeat, the tag would never advance to v10.0.0. */
+        char *body1 = newer_release();                 /* v9.9.9 */
+        char *body2 = sdscatprintf(sdsempty(),
+                                   "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\">"
+                                   "<entry><id>tag:github.com,2008:Repository/123/v10.0.0</id></entry></feed>");
+        char *raw1 = http_ok(body1);
+        char *head_raw = head_ok();
+        char *raw2 = http_ok(body2);
+        struct tls_stub s;
+        if (tls_stub_start(&s, g_cert, g_key, raw1) != 0)
+        {
+            printf("    (skipped)\n");
+        }
+        else
+        {
+            s.multi = true;
+            s.max_requests = 12;
+            s.raw_response_2 = head_raw; /* asset HEAD for both rounds */
+            s.raw_response_3 = raw2;     /* the second feed: a newer tag */
+            uv_loop_t loop;
+            uv_loop_init(&loop);
+            struct hits h = {0, {0}};
+            sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
+            struct edc_update_service *svc =
+                edc_update_service_start(&loop, g_cert, url, "1.0.0", false,
+                                         /* delay */ 0, /* interval */ 150, on_found, &h);
+            CHECK(svc != NULL, "the service starts with a repeating interval");
+            pump(&loop, &h, 1, 4000);
+            CHECK(h.count == 1, "the first round reports once");
+            CHECK(strcmp(h.tag, "v9.9.9") == 0, "first reported tag is v9.9.9");
+            /* Wait for later rounds: a repeat timer must fetch again and see the new tag. */
+            for (int i = 0; i < 400 && h.count < 2; i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(h.count == 2, "a later round reports again when the tag changed");
+            CHECK(strcmp(h.tag, "v10.0.0") == 0, "the newer tag replaced the old one");
+
+            edc_update_service_stop(svc);
+            for (int i = 0; i < 200 && uv_run(&loop, UV_RUN_NOWAIT) != 0; i++)
+            {
+            }
+            CHECK(uv_loop_close(&loop) == 0, "the loop closes after a repeating service");
+            sdsfree(url);
+            tls_stub_stop(&s);
+        }
+        sdsfree(raw1);
+        sdsfree(raw2);
+        sdsfree(head_raw);
+        sdsfree(body1);
+        sdsfree(body2);
+    }
+
+    printf("\n── an UNCHANGED tag is not reported again (de-duplication) ──\n");
+    {
+        /* Every round serves the same feed. The repeating check runs many times (the stub
+         * answers up to 12 requests), but the same tag must be announced only once. */
+        char *body = newer_release();
+        char *raw = http_ok(body);
+        char *head_raw = head_ok();
+        struct tls_stub s;
+        if (tls_stub_start(&s, g_cert, g_key, raw) != 0)
+        {
+            printf("    (skipped)\n");
+        }
+        else
+        {
+            /* Connection 1 = feed (v9.9.9), 2 = asset HEAD, 3+ = the same feed again, so every
+             * later round finds the SAME tag and must be de-duplicated. */
+            s.multi = true;
+            s.max_requests = 12;
+            s.raw_response_2 = head_raw;
+            s.raw_response_3 = raw;
+            uv_loop_t loop;
+            uv_loop_init(&loop);
+            struct hits h = {0, {0}};
+            sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
+            struct edc_update_service *svc =
+                edc_update_service_start(&loop, g_cert, url, "1.0.0", false,
+                                         /* delay */ 0, /* interval */ 80, on_found, &h);
+            CHECK(svc != NULL, "the service starts");
+            /* Run well past several intervals; the stub serves up to 12 requests (≈6 rounds). */
+            pump(&loop, &h, 0, 2500);
+            CHECK(h.count == 1, "the same tag is reported once across many rounds");
+
+            edc_update_service_stop(svc);
+            for (int i = 0; i < 200 && uv_run(&loop, UV_RUN_NOWAIT) != 0; i++)
+            {
+            }
+            CHECK(uv_loop_close(&loop) == 0, "the loop closes");
+            sdsfree(url);
+            tls_stub_stop(&s);
+        }
+        sdsfree(raw);
+        sdsfree(head_raw);
+        sdsfree(body);
+    }
+
     printf("\n── degenerate arguments ──\n");
     {
         uv_loop_t loop;
         uv_loop_init(&loop);
         struct hits h = {0, {0}};
-        CHECK(edc_update_service_start(NULL, g_cert, "https://x/y", "1.0.0", false, 0, on_found, &h) == NULL,
+        CHECK(edc_update_service_start(NULL, g_cert, "https://x/y", "1.0.0", false, 0, /* interval */ 0, on_found, &h) == NULL,
               "no loop means nothing starts");
-        CHECK(edc_update_service_start(&loop, g_cert, NULL, "1.0.0", false, 0, on_found, &h) == NULL,
+        CHECK(edc_update_service_start(&loop, g_cert, NULL, "1.0.0", false, 0, /* interval */ 0, on_found, &h) == NULL,
               "no URL means nothing starts");
-        CHECK(edc_update_service_start(&loop, g_cert, "", "1.0.0", false, 0, on_found, &h) == NULL,
+        CHECK(edc_update_service_start(&loop, g_cert, "", "1.0.0", false, 0, /* interval */ 0, on_found, &h) == NULL,
               "an empty URL means nothing starts");
-        CHECK(edc_update_service_start(&loop, g_cert, "https://x/y", NULL, false, 0, on_found, &h) == NULL,
+        CHECK(edc_update_service_start(&loop, g_cert, "https://x/y", NULL, false, 0, /* interval */ 0, on_found, &h) == NULL,
               "no current version means nothing starts");
-        CHECK(edc_update_service_start(&loop, g_cert, "https://x/y", "1.0.0", false, 0, NULL, &h) == NULL,
+        CHECK(edc_update_service_start(&loop, g_cert, "https://x/y", "1.0.0", false, 0, /* interval */ 0, NULL, &h) == NULL,
               "no callback means nothing starts");
         edc_update_service_stop(NULL);
         CHECK(true, "stopping NULL is a no-op");

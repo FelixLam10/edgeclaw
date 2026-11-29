@@ -313,7 +313,7 @@ struct edc_app *edc_app_new(bool setup, int sandbox_override)
             sds url = app_update_url();
             app->update_service = edc_update_service_start(&app->runner->loop, cacert, url, current,
                                                            app->config->update_allow_pre, app_update_delay_ms(),
-                                                           app_update_found, app);
+                                                           EDC_UPDATE_POLL_INTERVAL_MS, app_update_found, app);
             sdsfree(url);
             sdsfree(cacert);
         }

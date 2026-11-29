@@ -6,19 +6,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* One check per launch, off every thread that matters. The worker blocks for up to one timeout,
- * so it cannot be the UI thread nor the actor loop; it gets its own thread and posts the result
- * back with uv_async. The delay before the request is load-bearing, not cosmetic: a semaphore
- * makes the worker WAIT for the timer rather than merely postponing the report. */
+/* First check at launch, then every interval. The worker blocks for up to one timeout, so it
+ * cannot be the UI thread nor the actor loop; it gets its own thread and posts the result back
+ * with uv_async. A repeat timer on the caller's loop posts the semaphore for each later round.
+ * The delay before the FIRST request is load-bearing: a semaphore makes the worker WAIT rather
+ * than merely postponing the report. */
 struct edc_update_service
 {
     uv_thread_t worker;
     bool worker_started;
     uv_sem_t go;
     bool sem_ready;
+    bool stopping; /* set by stop() before posting, read by the looping worker */
 
     uv_async_t found;
     uv_timer_t delay;
+    uint64_t interval;
     bool found_ready;
     bool delay_ready;
     bool handles_closing;
@@ -30,9 +33,13 @@ struct edc_update_service
     sds current_version;
     bool allow_pre;
 
+    /* One round's result, published by the worker and consumed once on the loop. */
     sds found_tag;
     sds found_asset;
     bool has_result;
+
+    /* Last announced tag, owned by the loop thread; an unchanged tag is not reported twice. */
+    sds last_tag;
 
     edc_update_found_fn on_found;
     void *ud;
@@ -42,28 +49,34 @@ static void update_worker(void *arg)
 {
     struct edc_update_service *svc = arg;
 
-    uv_sem_wait(&svc->go);
-
-    sds tag = NULL, asset = NULL;
-    edc_update_diag diag;
-    diag.outcome = EDC_UPDATE_UP_TO_DATE;
-    diag.http_status = 0;
-    const bool found = edc_update_check_ex(svc->cacert, svc->api_url, svc->current_version, svc->allow_pre,
-                                           1u << 20 , 10000 , &tag, &asset, &diag);
-    if (found)
+    for (;;)
     {
-        svc->found_tag = tag;
-        svc->found_asset = asset;
-        svc->has_result = true;
-        uv_async_send(&svc->found);
-        return;
-    }
+        uv_sem_wait(&svc->go);
+        if (svc->stopping)
+            break;
 
-    log_debug("update check: %s (http %d)", edc_update_outcome_name(diag.outcome), diag.http_status);
-    if (tag)
-        sdsfree(tag);
-    if (asset)
-        sdsfree(asset);
+        sds tag = NULL, asset = NULL;
+        edc_update_diag diag;
+        diag.outcome = EDC_UPDATE_UP_TO_DATE;
+        diag.http_status = 0;
+        const bool found = edc_update_check_ex(svc->cacert, svc->api_url, svc->current_version, svc->allow_pre,
+                                               1u << 20, 10000, &tag, &asset, &diag);
+        if (found)
+        {
+            svc->found_tag = tag;
+            svc->found_asset = asset;
+            svc->has_result = true;
+            uv_async_send(&svc->found);
+            tag = NULL;
+            asset = NULL;
+        }
+        else
+            log_debug("update check: %s (http %d)", edc_update_outcome_name(diag.outcome), diag.http_status);
+        if (tag)
+            sdsfree(tag);
+        if (asset)
+            sdsfree(asset);
+    }
 }
 
 static void update_on_async(uv_async_t *handle)
@@ -72,17 +85,26 @@ static void update_on_async(uv_async_t *handle)
     if (!svc || !svc->has_result)
         return;
     svc->has_result = false;
-    if (svc->on_found)
-        svc->on_found(svc->found_tag, svc->found_asset, svc->ud);
+
+    const char *tag = svc->found_tag ? svc->found_tag : "";
+    if (!svc->last_tag || strcmp(svc->last_tag, tag) != 0)
+    {
+        sdsfree(svc->last_tag);
+        svc->last_tag = sdsnew(tag);
+        if (svc->on_found)
+            svc->on_found(svc->found_tag, svc->found_asset, svc->ud);
+    }
+    sdsfree(svc->found_tag);
+    sdsfree(svc->found_asset);
+    svc->found_tag = NULL;
+    svc->found_asset = NULL;
 }
 
 static void update_on_delay(uv_timer_t *handle)
 {
     struct edc_update_service *svc = handle->data;
-    if (!svc)
-        return;
-    uv_timer_stop(handle);
-    uv_sem_post(&svc->go);
+    if (svc)
+        uv_sem_post(&svc->go); /* the timer repeats at |interval| */
 }
 
 /* Freed only when BOTH closes have come back: uv_close is asynchronous, so freeing the struct
@@ -102,6 +124,7 @@ static void update_close_cb(uv_handle_t *handle)
     sdsfree(svc->current_version);
     sdsfree(svc->found_tag);
     sdsfree(svc->found_asset);
+    sdsfree(svc->last_tag);
     if (svc->sem_ready)
         uv_sem_destroy(&svc->go);
     free(svc);
@@ -112,8 +135,9 @@ void edc_update_service_stop(struct edc_update_service *svc)
     if (!svc)
         return;
 
-    /* Release a worker parked on the semaphore BEFORE joining, or the join waits for a delay
-     * that will never fire. Posting twice is harmless: the worker waits once. */
+    /* Tell the looping worker to exit and release it if parked between rounds. If it is
+     * mid-check it finishes, sees `stopping` at the top of the loop and exits. */
+    svc->stopping = true;
     if (svc->sem_ready)
         uv_sem_post(&svc->go);
 
@@ -151,6 +175,7 @@ void edc_update_service_stop(struct edc_update_service *svc)
     sdsfree(svc->current_version);
     sdsfree(svc->found_tag);
     sdsfree(svc->found_asset);
+    sdsfree(svc->last_tag);
     if (svc->sem_ready)
         uv_sem_destroy(&svc->go);
     free(svc);
@@ -158,7 +183,7 @@ void edc_update_service_stop(struct edc_update_service *svc)
 
 struct edc_update_service *edc_update_service_start(uv_loop_t *loop, const char *cacert_path, const char *api_url,
                                                     const char *current_version, bool allow_pre, uint64_t delay_ms,
-                                                    edc_update_found_fn on_found, void *ud)
+                                                    uint64_t interval_ms, edc_update_found_fn on_found, void *ud)
 {
     if (!loop || !api_url || !api_url[0] || !current_version || !on_found)
         return NULL;
@@ -171,6 +196,7 @@ struct edc_update_service *edc_update_service_start(uv_loop_t *loop, const char 
     svc->api_url = sdsnew(api_url);
     svc->current_version = sdsnew(current_version);
     svc->allow_pre = allow_pre;
+    svc->interval = interval_ms;
     svc->on_found = on_found;
     svc->ud = ud;
 
@@ -214,6 +240,7 @@ struct edc_update_service *edc_update_service_start(uv_loop_t *loop, const char 
     }
     svc->worker_started = true;
 
-    uv_timer_start(&svc->delay, update_on_delay, delay_ms, 0);
+    /* First firing at |delay_ms|, then repeat at |interval_ms| (0 = one shot). */
+    uv_timer_start(&svc->delay, update_on_delay, delay_ms, interval_ms);
     return svc;
 }
