@@ -81,6 +81,25 @@ int main(void)
               "an out-of-range index is refused");
     }
 
+    /* A LazyBubble keeps its measured height on the stable ChatBubbleRef, so a
+     * proxy rebuild (older-page prepend reindexes every proxy) can restore the
+     * height without re-rendering the bubble. The width is part of the key: a
+     * resize must not reuse a height measured at another width. */
+    {
+        edc::MessageWindow window(&refs);
+        auto proxy = window.Proxy(0);
+        CHECK(proxy->CachedHeight(80) == -1, "an unmeasured row has no cached height");
+        proxy->CacheHeight(7, 80);
+        CHECK(proxy->CachedHeight(80) == 7, "the measured height is cached on the descriptor");
+        CHECK(proxy->CachedHeight(60) == -1, "a different width does not reuse the height");
+        /* A fresh proxy for the same slot sees the same descriptor value: this
+         * is the rebuild-survival the older-page path relies on. */
+        auto rebuilt = window.Proxy(0);
+        CHECK(rebuilt->CachedHeight(80) == 7, "a rebuilt proxy restores the cached height");
+        proxy->CacheHeight(-1, 0); /* expand/resize invalidation */
+        CHECK(rebuilt->CachedHeight(80) == -1, "clearing the cache invalidates every proxy");
+    }
+
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

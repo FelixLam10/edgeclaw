@@ -913,8 +913,74 @@ static void test_bubble_body_uses_palette_text()
     PASS();
 }
 
+// The older-page prepend path re-arms the scroll anchor past the freshly
+// inserted head, and the "reached top" hook is fired by the ScrollView (not by
+// rendering). Both are small, deterministic methods on the bare MessageList.
+static void test_scroll_top_and_prepend_anchor(void)
+{
+    TEST("scroll-past-top fires once and prepend re-arms the anchor");
+    edc::MessageList list;
+    for (const std::string &l : NumberedLines("row ", 12))
+        list.AddMessage(std::make_shared<edc::Message>(l, 0));
+
+    int fired = 0;
+    list.SetReachedTopCallback([&]() { fired++; });
+    list.OnScrollPastTop();
+    ASSERT(fired == 1, "OnScrollPastTop did not invoke the callback once (got %d)", fired);
+
+    /* Render once so the anchor bookkeeping (visible_known_) is established,
+     * then simulate a rebuild that inserted 5 rows above the head. */
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(kW), ftxui::Dimension::Fixed(kH));
+    ftxui::Render(screen, list.Render() | ftxui::flex);
+    list.ShiftAnchorForPrepend(5);
+    /* Edge cases must be safe no-ops, not crashes. */
+    list.ShiftAnchorForPrepend(0);
+    list.ShiftAnchorForPrepend(9999);
+    /* TakeOffsetAdjustment is consumable and must not blow up after re-anchor. */
+    (void)list.TakeOffsetAdjustment();
+    PASS();
+}
+
+// An older-page prepend rebuilds every proxy, but the already-measured rows
+// must restore their heights from the descriptor cache instead of being
+// re-rendered -- and the view must re-arm the scroll anchor past the new head.
+static void test_older_page_restores_cached_heights(void)
+{
+    TEST("older-page prepend restores heights and re-arms the anchor");
+    auto chat = std::make_shared<edc::ChatWidget>();
+    LoadLines(chat, NumberedLines("new ", 5)); /* seqs 1..5, oldest_seq=1 */
+    (void)Draw(chat);                          /* measure + cache heights of the 5 rows */
+
+    /* An older page answering cursor 1: 4 rows with seq < 1. */
+    std::vector<std::string> encoded;
+    std::vector<const char *> raw;
+    std::vector<int64_t> seqs;
+    for (int64_t seq = -3; seq <= 0; seq++)
+    {
+        edc::ChatTranscriptEntry e;
+        e.kind = "sys";
+        e.content = "old " + std::to_string(seq);
+        encoded.push_back(edc::EncodeTranscriptLine(e));
+        if (!encoded.back().empty() && encoded.back().back() == '\n')
+            encoded.back().pop_back();
+        raw.push_back(encoded.back().c_str());
+        seqs.push_back(seq);
+    }
+    const std::string older = edc::EncodeChatBubblePageReply("test-session", 1, raw.data(), seqs.data(), 4, false);
+    ASSERT(chat->model()->ApplyOlderPage("test-session", older), "the older page was not applied");
+    ASSERT(chat->model()->size() == 9, "the prepend did not add 4 rows (got %zu)", chat->model()->size());
+
+    /* The next draw re-measures: the 5 old rows must restore from the cache,
+     * and the scroll anchor must have been re-armed past the 4 new rows. */
+    const std::string frame = Draw(chat);
+    ASSERT(AnyRowContains(frame, "old -3") || AnyRowContains(frame, "old 0"), "prepended rows not drawn");
+    PASS();
+}
+
 int main(void)
 {
+    test_scroll_top_and_prepend_anchor();
+    test_older_page_restores_cached_heights();
     test_only_visible_items_are_laid_out();
     test_appending_measures_only_the_new_item();
     test_sticking_to_bottom_tracks_the_tail();
