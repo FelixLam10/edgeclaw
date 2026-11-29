@@ -11,11 +11,7 @@
 #include <string.h>
 #include "edc_list.h"
 
-/* The history slot array's only bulk operation; defined with the history section below
- * and needed by edc_task_group_free() at the top. */
 static void history_clear(struct edc_task_group *group);
-
-/* ── Lifetime ──────────────────────────────────────────────── */
 
 struct edc_task_group *edc_task_group_new(struct edc_task *leader)
 {
@@ -31,10 +27,8 @@ struct edc_task_group *edc_task_group_new(struct edc_task *leader)
     group->is_orphaned = false;
     group->is_archived = false;
     group->archived_at = 0;
-    /* User group is the default; a system group is only named explicitly by a
-     * system task's creator (see edc_group_kind in task_group.h). */
     group->kind = EDC_GROUP_KIND_USER;
-    group->history = NULL; /* slots are added as the history is built */
+    group->history = NULL;
     group->memory_tokens = 0;
     group->fold_files = NULL;
     group->fold_epoch = 0;
@@ -43,15 +37,10 @@ struct edc_task_group *edc_task_group_new(struct edc_task *leader)
     leader->group = group;
     leader->group_id = group->group_id;
 
-    /* The leader starts ALIVE (a fresh task's default), so this group is busy: no idle
-     * stamp yet. Recounting here rather than assuming also covers a caller that hands
-     * over an already-terminal leader. */
     edc_task_group_refresh_busy(group, time(NULL));
 
     return group;
 }
-
-/* ── "Is anybody still working?" ───────────────────────────── */
 
 void edc_task_group_refresh_busy(struct edc_task_group *group, time_t now)
 {
@@ -71,10 +60,9 @@ void edc_task_group_refresh_busy(struct edc_task_group *group, time_t now)
     const int was = group->busy_members;
     group->busy_members = busy;
     if (busy > 0)
-        group->idle_since = 0; /* somebody can still move: the idle clock is not running */
+        group->idle_since = 0;
     else if (was > 0 || group->idle_since == 0)
-        group->idle_since = now; /* it went idle now, or was first seen idle now */
-    /* else: already idle with a stamp -- keep the moment it started, not "still idle". */
+        group->idle_since = now;
 }
 
 void edc_task_group_free(struct edc_task_group *group)
@@ -94,12 +82,9 @@ void edc_task_group_free(struct edc_task_group *group)
         cJSON_Delete(group->tools_decl);
     if (group->tool_deltas)
         cJSON_Delete(group->tool_deltas);
-    /* memory text is DB-only (no free here); fold_files stays in memory. */
     edc_fold_files_free(group->fold_files);
     free(group);
 }
-
-/* ── Kind ──────────────────────────────────────────────────── */
 
 const char *edc_task_group_kind_name(edc_group_kind kind)
 {
@@ -127,9 +112,6 @@ bool edc_task_group_is_system(const struct edc_task_group *group)
     return group && group->kind == EDC_GROUP_KIND_SYSTEM;
 }
 
-/* ── Group history ─────────────────────────────────────────── */
-
-/* Append a slot, growing the array. */
 static struct edc_history_slot *history_slot_new(struct edc_task_group *group)
 {
     if (!group)
@@ -186,7 +168,7 @@ void edc_task_group_history_add_owned(struct edc_task_group *group, cJSON *msg)
     struct edc_history_slot *slot = history_slot_new(group);
     if (!slot)
     {
-        cJSON_Delete(msg); /* the caller handed ownership over */
+        cJSON_Delete(msg);
         return;
     }
     slot->owned = msg;
@@ -197,9 +179,6 @@ void edc_task_group_history_add_turn(struct edc_task_group *group, struct edc_tu
     if (!group || !turn)
         return;
 
-    /* Only the ids: the rows stay in the store and are read when a request actually
-     * sends them. This is the difference between a history that costs a pointer per
-     * message and one that costs the message. */
     int folded = (turn->folded_prefix > 0) ? turn->folded_prefix : 0;
     if (folded > turn->msg_count)
         folded = turn->msg_count;
@@ -254,8 +233,6 @@ cJSON *edc_task_group_history_msgs(struct edc_task_group *group, int from, int t
     if (to <= from)
         return NULL;
 
-    /* Two passes so the DB-backed slots are fetched in ONE query: with a group whose
-     * history is 40k messages, one lookup per slot is 40k round trips. */
     const int n = to - from;
     const char **ids = malloc((size_t)n * sizeof(*ids));
     int *slot_of = malloc((size_t)n * sizeof(*slot_of));
@@ -280,12 +257,6 @@ cJSON *edc_task_group_history_msgs(struct edc_task_group *group, int from, int t
     free(ids);
     free(slot_of);
 
-    /* Alignment guard: `loaded` skips ids whose row vanished between collecting them and
-     * this query, and the walk below cannot tell WHICH slot is missing -- it would hand
-     * slot i the row that belongs to slot i+1 and every message after it would be off by
-     * one. Rare (a row disappears only through truncate/clear, which rebuild the history),
-     * but silently shifting a conversation is exactly the failure this whole refactor is
-     * trying to make impossible. When the counts disagree, fall back to per-slot lookups. */
     const int n_loaded = loaded ? cJSON_GetArraySize(loaded) : 0;
     if (n_ids > 0 && n_loaded != n_ids)
     {
@@ -307,10 +278,6 @@ cJSON *edc_task_group_history_msgs(struct edc_task_group *group, int from, int t
         return out_fallback;
     }
 
-    /* Walk the slots in order, taking from |loaded| only the rows it actually returned
-     * (a missing id is skipped rather than leaving a hole in the request). Detaching
-     * always takes index 0: detaching from the front shifts everything after it, so a
-     * running index would skip every other message. */
     cJSON *out = cJSON_CreateArray();
     for (int i = from; i < to; i++)
     {
@@ -347,8 +314,6 @@ const char *edc_task_group_history_role(struct edc_task_group *group, int i)
         return cJSON_GetStringValue(cJSON_GetObjectItem(slot->owned, "role"));
     if (slot->msg_id)
     {
-        /* Only the role column is read, and the buffer belongs to the group: the caller
-         * (the request builder's window start) compares it and drops it immediately. */
         edc_msg_role_by_id(slot->msg_id, group->role_buf, sizeof(group->role_buf));
         return group->role_buf;
     }
@@ -365,12 +330,6 @@ int64_t edc_task_group_history_tokens(struct edc_task_group *group, int from, in
     if (to <= from)
         return 0;
 
-    /* Sum the tokens cached in each slot when its id was staged into the history. The
-     * stored estimate is immutable once a message is appended, so the cache cannot drift;
-     * history is rebuilt (slots including tokens cleared) at fold landing and on load.
-     * This turns every sidebar snapshot's context-token walk into a pure in-memory sum --
-     * no id collection, no store query, no WAL commit. Owned slots have no stored token,
-     * so derive those from the in-memory object as before. */
     int64_t total = 0;
     for (int i = from; i < to; i++)
     {
@@ -382,7 +341,6 @@ int64_t edc_task_group_history_tokens(struct edc_task_group *group, int from, in
     }
     return total;
 }
-
 
 struct edc_task **edc_task_group_content_order(struct edc_task_group *group, size_t *n)
 {
@@ -405,7 +363,6 @@ struct edc_task **edc_task_group_content_order(struct edc_task_group *group, siz
         }
         arr[cnt++] = t;
     }
-    /* Unfinished ones go last (their content is newest), keeping insertion order. */
     for (size_t i = 1; i < cnt; i++)
     {
         struct edc_task *key = arr[i];
@@ -432,20 +389,13 @@ void edc_task_group_rebuild_history(struct edc_task_group *group)
     if (!group)
         return;
 
-    /* Keep the existing system prompt object: requests used to reference history[0]
-     * directly, and other code still holds the pointer it got from
-     * edc_context_append_system_part. A tool-set notice is the one thing that must NOT be
-     * kept: it can sit at index 0 (a group whose prompt was never built) and keeping it
-     * here would duplicate it, because the notices are re-appended below.
-     * `toolset_reason` is the marker that identifies one. */
     cJSON *sys0 = NULL;
     if (group->history_count > 0)
     {
         struct edc_history_slot *first = &group->history[0];
         if (first->owned && !cJSON_HasObjectItem(first->owned, "toolset_reason"))
-            sys0 = first->owned; /* detached below by taking ownership */
+            sys0 = first->owned;
     }
-    /* Drop every slot, but do not delete |sys0|: it is about to be re-added. */
     if (group->history)
     {
         for (int i = 0; i < group->history_count; i++)
@@ -464,10 +414,6 @@ void edc_task_group_rebuild_history(struct edc_task_group *group)
     {
         edc_task_group_history_add_owned(group, sys0);
     }
-    /* A system group carries no system prompt: it holds only one-shot fold calls,
-     * whose requests bring their own instruction (edc_llm_request); nothing reads
-     * the group history. Building a main prompt here at load time would waste work
-     * and leave a misleading slot. */
     else if (group->session && group->session->config && group->kind != EDC_GROUP_KIND_SYSTEM)
     {
         sds prompt = edc_context_build_system_prompt(group->session->config, group->session->workdir);
@@ -478,10 +424,6 @@ void edc_task_group_rebuild_history(struct edc_task_group *group)
         edc_task_group_history_add_owned(group, sys);
     }
 
-    /* Group content order (the same function as fold selection -- they must agree):
-     * completed by completion_seq, unfinished last (not yet committed to history but
-     * the newest content). sink=GROUP_MEMORY members are skipped: their turn is a
-     * fold prompt and would feed the previous prompt into the next fold. */
     size_t n = 0;
     struct edc_task **arr = edc_task_group_content_order(group, &n);
     for (size_t i = 0; i < n; i++)
@@ -492,15 +434,6 @@ void edc_task_group_rebuild_history(struct edc_task_group *group)
     }
     free(arr);
 
-    /* Tool-set change notices go last: they are not turns, so every rebuild (a fold landing
-     * or a restart) has to put them back. Losing them would leave the model holding a tool
-     * that silently stopped existing -- the exact failure this design exists to avoid.
-     *
-     * Only the LAST one is replayed. Each notice carries a complete `<tools>` section (the
-     * whole current declaration set, not a diff), so the newest one already subsumes every
-     * earlier one -- and the tag is what lets the model read it as a replacement rather than
-     * as an extra opinion. Replaying them all would accumulate a few hundred tokens per
-     * change in a request that is re-sent every turn, for information that is already stale. */
     if (group->tool_deltas)
     {
         const int n = cJSON_GetArraySize(group->tool_deltas);
@@ -509,14 +442,11 @@ void edc_task_group_rebuild_history(struct edc_task_group *group)
     }
 }
 
-/* ── Member management ─────────────────────────────────────── */
-
 void edc_task_group_add_task(struct edc_task_group *group, struct edc_task *task)
 {
     if (!group || !task)
         return;
 
-    /* already a member of this group */
     if (task->group == group)
         return;
 
@@ -566,8 +496,6 @@ struct edc_task *edc_task_group_find_task(struct edc_task_group *group, int64_t 
     }
     return NULL;
 }
-
-/* ── Leader management ─────────────────────────────────────── */
 
 void edc_task_group_set_leader(struct edc_task_group *group, struct edc_task *new_leader)
 {
@@ -633,16 +561,6 @@ sds edc_task_group_unavailable_reason(const struct edc_task_group *g, const char
     return sdscatprintf(sdsempty(), "**Group** `%s` is finished — start a fresh one.", edc_id_str(g->group_id));
 }
 
-/* ── Signals ───────────────────────────────────────────────── */
-
-/* Per-member signalling is NOT here: signalling also does the host's bookkeeping per
- * member (index / reclaim queue / mark-dirty / settle), and the group does not know
- * the host -- that loop lives in the scheduler (sched_signal_group_members). Only the
- * group's own part remains here, so "host forgot a member's bookkeeping" has one
- * code path, not two. */
-
-/** The group's OWN wrap-up after a group-level signal: leader cancelled -> mark the
- *  group orphaned. (Outside the member roster; only the group module knows it.) */
 void edc_task_group_finish_signal(struct edc_task_group *group)
 {
     if (!group)
@@ -652,8 +570,6 @@ void edc_task_group_finish_signal(struct edc_task_group *group)
         edc_task_group_mark_orphaned(group);
     }
 }
-
-/* ── State queries ─────────────────────────────────────────── */
 
 bool edc_task_group_is_foreground_capable(struct edc_task_group *group)
 {
@@ -695,10 +611,6 @@ size_t edc_task_group_unfolded_msg_count(struct edc_task_group *group)
     if (!group)
         return 0;
 
-    /* Count only CONVERSATION tasks' messages (see edc_task_is_foldable):
-     * sink=GROUP_MEMORY tasks (the fold task itself) do not participate in folding and
-     * must not push the threshold up, or the system group would trigger a pointless
-     * fold. */
     size_t total = 0;
     struct edc_task *t;
     LL_FOREACH2(group->members, t, group_next)

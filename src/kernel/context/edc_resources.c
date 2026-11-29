@@ -26,8 +26,6 @@ static bool has_root(const UT_array *out, const sds path)
     return false;
 }
 
-/* Take ownership of |path|; only an existing directory is recorded, and only once (a
- * missing directory is normal: nobody has every vendor's). */
 static void add_root(UT_array *out, sds path)
 {
     if (has_root(out, path) || !is_dir(path))
@@ -45,9 +43,6 @@ UT_array *edc_resource_dirs(const struct edc_config *conf, const char *workdir)
     UT_array *out;
     utarray_new(out, &ut_resource_dir_icd);
 
-    /* The PROJECT first: the most specific one wins, so a repository may ship its own
-     * skills and govern them. Order is by precedence, not by root kind, and a collision is
-     * REPORTED (the shadowed copy is named) rather than dropped silently. */
     if (!conf || conf->load_project_resources)
     {
         static const char *const project[] = {
@@ -67,7 +62,7 @@ UT_array *edc_resource_dirs(const struct edc_config *conf, const char *workdir)
             sds parent = edc_path_dirname(cur);
             if (!parent || strcmp(parent, cur) == 0)
             {
-                sdsfree(parent); /* reached the root: dirname stopped changing */
+                sdsfree(parent);
                 break;
             }
             sdsfree(cur);
@@ -76,11 +71,9 @@ UT_array *edc_resource_dirs(const struct edc_config *conf, const char *workdir)
         sdsfree(cur);
     }
 
-    /* Ours next: the workspace is our own store and the only WRITABLE root. */
     if (conf && conf->workspace)
         add_root(out, sdsdup(conf->workspace));
 
-    /* The user's foreign roots last, under $HOME. */
     const char *home = getenv("HOME");
     if (home && *home)
     {

@@ -1,13 +1,3 @@
-/* ── Schema migration, in the binary ─────────────────────────────────────────
- *
- * The python scripts under tools/ proved this discipline on real databases. This file is
- * that discipline with a different operator: it runs when the user starts EdgeClaw, so
- * "upgrade" does not mean "find a script, find a python, get the TMPDIR right, and hope".
- *
- * What is deliberately NOT here: a downgrade path, a dual-write mode, or a fallback to
- * some older interpreter of the file. A database is either at the version this binary
- * understands or it is refused with an explanation (see edc_state_store.c).
- */
 
 #include "edc_state_migrate.h"
 
@@ -34,8 +24,6 @@
 #define edc_unlink unlink
 #endif
 
-/* ══ Small helpers ═══════════════════════════════════════════════════════════════════ */
-
 static void set_err(char *err, size_t cap, const char *fmt, ...)
 {
     if (!err || cap == 0)
@@ -46,7 +34,6 @@ static void set_err(char *err, size_t cap, const char *fmt, ...)
     va_end(ap);
 }
 
-/* Run a statement that returns no rows. `what` names it in the error. */
 static bool run_sql(sqlite3 *db, const char *sql, const char *what, char *err, size_t cap)
 {
     char *msg = NULL;
@@ -61,7 +48,6 @@ static bool run_sql(sqlite3 *db, const char *sql, const char *what, char *err, s
     return true;
 }
 
-/* Run a query whose first column of the first row is an integer. */
 static bool query_one_int(sqlite3 *db, const char *sql, sqlite3_int64 *out, char *err,
                           size_t cap)
 {
@@ -86,7 +72,6 @@ static bool query_one_int(sqlite3 *db, const char *sql, sqlite3_int64 *out, char
     return ok;
 }
 
-/* Run a query whose first column of the first row is TEXT ("ok" / "row counts" / ...). */
 static bool query_one_text(sqlite3 *db, const char *sql, char *out, size_t cap, char *err,
                            size_t err_cap)
 {
@@ -126,11 +111,11 @@ static bool has_column(sqlite3 *db, const char *table, const char *column)
 
 /* Is |column| declared NOT NULL on |table|? pragma_table_info.notnull is 1 for a
  * NOT NULL column. Returns false when the column is absent or the query fails. */
+/* "notnull" is a keyword in SQLite: it must be quoted or the prepare fails with
+ * 'near "notnull": syntax error'. False when the column is absent or the query fails. */
 static bool column_is_notnull(sqlite3 *db, const char *table, const char *column,
                               char *err, size_t cap)
 {
-    /* "notnull" is a keyword in SQLite: quote it or the prepare fails with
-     * 'near "notnull": syntax error'. */
     sds sql = sdscatprintf(sdsempty(), "SELECT \"notnull\" FROM pragma_table_info('%s') "
                                        "WHERE name='%s'",
                            table, column);
@@ -140,11 +125,8 @@ static bool column_is_notnull(sqlite3 *db, const char *table, const char *column
     return ok;
 }
 
-/* ══ Backup ════════════════════════════════════════════════════════════════════════ */
-
-/* Copy one file. On failure the partial destination is removed: a truncated copy that
- * looks like a backup is worse than no backup, because the next thing that happens is
- * someone trusting it. */
+/* On failure the partial destination is removed: a truncated copy that looks like a backup is
+ * worse than no backup, because the next thing to happen is someone trusting it. */
 static bool copy_file(const char *src, const char *dst, char *err, size_t cap)
 {
     FILE *in = fopen(src, "rb");
@@ -200,12 +182,9 @@ static bool copy_file(const char *src, const char *dst, char *err, size_t cap)
     return ok;
 }
 
-/* Does `path` open as a SQLite database whose quick_check passes? Used to prove the copy
- * is readable BEFORE anything is written to the original. */
 static bool file_is_healthy_db(const char *path, int *task_rows, char *err, size_t cap)
 {
     sqlite3 *db = NULL;
-    /* Read-only: a diagnostic must not create a -wal or repair anything. */
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
     {
         set_err(err, cap, "cannot open %s: %s", path, db ? sqlite3_errmsg(db) : "out of memory");
@@ -232,22 +211,14 @@ static bool file_is_healthy_db(const char *path, int *task_rows, char *err, size
     return ok;
 }
 
-/* Fold the WAL back into the main file, then copy it aside.
- *
- * The checkpoint is what makes "one file" a complete backup: without it the copy could
- * describe a database missing its most recent commits, and the -wal would have to be
- * copied too (which the older python scripts did, and could still be mis-assembled by
- * hand). After TRUNCATE the main file is the whole database, so the common case needs no
- * sibling files at all. The siblings are still copied when they exist, because a
- * checkpoint can legitimately refuse (a reader holding an old snapshot) and in that case
- * the -wal IS part of the data.
- */
+/* Fold the WAL back into the main file, then copy it aside: after TRUNCATE the main file IS the
+ * whole database. The siblings are copied when they exist, because a checkpoint can legitimately
+ * refuse (a reader holding an old snapshot) and then the -wal is part of the data. */
 static bool backup_database(sqlite3 *db, const char *db_path, int from, sds *out_path,
                            char *err, size_t cap)
 {
     if (!run_sql(db, "PRAGMA wal_checkpoint(TRUNCATE)", "wal checkpoint", err, cap))
     {
-        /* Not fatal: the copy below includes -wal, which is where the data then lives. */
         log_warn("state_store: wal checkpoint before backup failed (%s); copying -wal too", err);
     }
 
@@ -278,9 +249,6 @@ static bool backup_database(sqlite3 *db, const char *db_path, int from, sds *out
             char side_err[256] = {0};
             if (!copy_file(src, side, side_err, sizeof side_err))
             {
-                /* Only the main file is load-bearing; a missing -shm is rebuilt by SQLite
-                 * and a missing -wal after a successful TRUNCATE holds nothing. Say so and
-                 * keep going rather than aborting a migration over a temp file. */
                 log_warn("state_store: could not copy %s (%s)", src, side_err);
                 edc_unlink(side);
             }
@@ -304,9 +272,6 @@ static bool backup_database(sqlite3 *db, const char *db_path, int from, sds *out
     return true;
 }
 
-/* ══ Verification ══════════════════════════════════════════════════════════════════ */
-
-/* Row counts that a migration must not change, captured before the first step. */
 struct row_baseline
 {
     const char *table;
@@ -331,24 +296,6 @@ static bool capture_row_counts(sqlite3 *db, struct row_baseline *rows, size_t n,
     return true;
 }
 
-/* ══ The steps ═════════════════════════════════════════════════════════════════════ */
-
-/* v7 -> v8. Two columns that used to be implicit became explicit state.
- *
- *   tasks.memo_baseline_done   was inferred from `memo_seen_seq == 0`, which overloaded one
- *                              watermark with two unrelated facts, so the case that matters
- *                              most (the index was delivered while memory was still empty)
- *                              was unrepresentable.
- *   memo_events.changed        was in-memory only, so a restart turned every past change
- *                              into "unknown" and notices fell back to reprinting whole
- *                              summaries -- the exact rendering the mask exists to avoid.
- *
- * ADD COLUMN with a constant default is O(1) in SQLite (no table rebuild), which is why
- * this stays a handful of statements on a 462 MB database.
- *
- * The backfill is not a guess: under v7 every notice delivery advanced `memo_seen_seq`, so
- * a watermark past the origin means the index was necessarily delivered. `changed` stays 0
- * -- the documented "unknown", which renders exactly as v7 did. */
 static bool step_v7_to_v8(sqlite3 *db, char *err, size_t cap)
 {
     if (!run_sql(db, "ALTER TABLE tasks ADD COLUMN memo_baseline_done INTEGER NOT NULL DEFAULT 0",
@@ -365,11 +312,6 @@ static bool step_v7_to_v8(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* What v8 claims to have achieved. Run after the transaction committed.
- *
- * The last two assertions are the ones worth having: they are the invariants the python
- * script established on real data, and the failure they guard is silent (a task marked
- * un-baselined while its watermark says otherwise gets sent an index it has already seen). */
 static bool verify_v8(sqlite3 *db, char *err, size_t cap)
 {
     if (!has_column(db, "tasks", "memo_baseline_done"))
@@ -407,12 +349,6 @@ static bool verify_v8(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-
-/* v8 -> v9: chat_bubbles, the TUI's durable view state (was chat.jsonl).
- * Purely additive: no existing table is touched, so a 125 MB v8 database
- * migrates with zero data rewrite. The DDL is duplicated from EDC_SCHEMA_SQL on
- * purpose -- a fresh v9 database and a migrated one must have the same shape,
- * and tests/test_state_migrate.c asserts exactly that. */
 static bool step_v8_to_v9(sqlite3 *db, char *err, size_t cap)
 {
     if (!run_sql(db,
@@ -456,10 +392,6 @@ static bool verify_v9(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v9 -> v10: persist the reduced memory-round corpus budget on each group.
- * Purely additive (one ALTER TABLE ADD COLUMN, constant default), so a 462 MB v9
- * database migrates with zero data rewrite. 0 is the documented "full cap" value, which
- * is exactly what every pre-v10 group had in memory before the restart. */
 static bool step_v9_to_v10(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db,
@@ -474,8 +406,6 @@ static bool verify_v10(sqlite3 *db, char *err, size_t cap)
         set_err(err, cap, "v10 is stamped but groups has no fold_corpus_budget column");
         return false;
     }
-    /* The default is load-bearing: 0 means "full cap", not "fold nothing". A migration
-     * that wrote any other value would silently shrink every existing group's corpus. */
     sqlite3_int64 n = 0;
     if (!query_one_int(db, "SELECT count(*) FROM groups WHERE fold_corpus_budget != 0", &n, err,
                        cap))
@@ -489,9 +419,6 @@ static bool verify_v10(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v10 -> v11: persist the "fold failed, barrier still held" state on each group.
- * Purely additive (one ALTER TABLE ADD COLUMN, constant default); 0 means healthy,
- * which is exactly what every pre-v11 group was in memory before this change. */
 static bool step_v10_to_v11(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db,
@@ -509,8 +436,6 @@ static bool verify_v11(sqlite3 *db, char *err, size_t cap)
         set_err(err, cap, "v11 is stamped but groups is missing a fold-state column");
         return false;
     }
-    /* The defaults are load-bearing: any other value would freeze pre-v11 groups whose
-     * folds had actually succeeded. */
     sqlite3_int64 n = 0;
     if (!query_one_int(db, "SELECT count(*) FROM groups WHERE fold_failure_state != 0 OR fold_held != 0",
                        &n, err, cap))
@@ -523,11 +448,6 @@ static bool verify_v11(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v11 -> v12: count how often each memo entry's detail was read via memory_get.
- * Additive like the other bumps: one ALTER TABLE ADD COLUMN with a constant default,
- * so a large v11 DB upgrades with zero data rewrite. 0 is the honest value for every
- * pre-v12 entry -- their reads were never recorded, and inventing a number would
- * corrupt the usage analysis this column exists to enable. */
 static bool step_v11_to_v12(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db, "ALTER TABLE memo_entries ADD COLUMN read_count INTEGER NOT NULL DEFAULT 0",
@@ -552,9 +472,6 @@ static bool verify_v12(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v12 -> v13: split read_count into two independent signals. RENAME keeps every
- * recorded memory_get count as get_count (no data loss, O(1)), and the new
- * search_count starts at 0 (unrecorded history cannot be invented). */
 static bool step_v12_to_v13(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db, "ALTER TABLE memo_entries RENAME COLUMN read_count TO get_count",
@@ -586,8 +503,6 @@ static bool verify_v13(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v13 -> v14: the independent corpus budget for the two-stage extract's L1 summary.
- * Additive O(1) ADD COLUMN; 0 is the honest "full cap" default for every pre-v14 group. */
 static bool step_v13_to_v14(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db, "ALTER TABLE groups ADD COLUMN extract_summary_budget INTEGER NOT NULL DEFAULT 0",
@@ -613,9 +528,6 @@ static bool verify_v14(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v14 -> v15: the `jobs` table (scheduled jobs, replacing workspace/jobs.json).
- * Two DDL statements: the table and its next_run index. The old jobs.json is NOT
- * imported -- those schedules are intentionally dropped. */
 static bool step_v14_to_v15(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db,
@@ -654,22 +566,6 @@ static bool verify_v15(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v15 -> v16: sessions.workdir becomes NOT NULL.
- *
- * A session that used to be "unbound" had workdir = NULL. From v16 on, the unbound state
- * is the empty string: load pins '' to the launch directory (edc_state_store_load), and
- * every writing path persists either a real path or ''. Two statements, both inside the
- * runner's transaction:
- *   1. backfill NULL -> '' (SET NOT NULL refuses a column holding NULL);
- *   2. ALTER COLUMN SET NOT NULL -- supported by SQLite 3.37+ (this build ships 3.53.4),
- *      O(1) metadata change, and unlike a table rebuild it does not rename the table out
- *      from under the child tables' ON DELETE CASCADE foreign keys.
- *
- * No DEFAULT is set here: this SQLite build has no ALTER COLUMN SET DEFAULT syntax. Every
- * INSERT that omits workdir was changed (same commit) to pass '' explicitly, so a migrated
- * database with no column default keeps working. A freshly created database still declares
- * DEFAULT '' in EDC_SCHEMA_SQL as a convenience; the two shapes differ only in that unused
- * default, which no code path relies on. */
 static bool step_v15_to_v16(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db, "UPDATE sessions SET workdir='' WHERE workdir IS NULL",
@@ -680,15 +576,9 @@ static bool step_v15_to_v16(sqlite3 *db, char *err, size_t cap)
 
 static bool verify_v16(sqlite3 *db, char *err, size_t cap)
 {
-    /* The NOT NULL constraint itself is the invariant: SQLite rejects any NULL workdir,
-     * so there is no separate "no NULL rows" check to perform (a row could only have a
-     * NULL there if the constraint were absent, which is what this check verifies). */
     return column_is_notnull(db, "sessions", "workdir", err, cap);
 }
 
-/* v16 -> v17: group retirement + a persistent idle clock. Three additive O(1) ADD
- * COLUMNs, all defaulting to 0, so every pre-v17 group starts un-archived with an
- * unknown idle clock (which the load path re-derives conservatively). */
 static bool step_v16_to_v17(sqlite3 *db, char *err, size_t cap)
 {
     return run_sql(db, "ALTER TABLE groups ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
@@ -718,23 +608,8 @@ static bool verify_v17(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v17 -> v18: repair incomplete v17 databases.
- *
- * Some v17 databases were stamped by an early build of the group-retirement change whose
- * v17 step added only is_archived / archived_at -- idle_since came later in the same
- * release. Those files carry `user_version=17` but lack groups.idle_since, so the current
- * load/flush SQL (which references it) fails to prepare: no group loads and the session
- * is quarantined -- every group vanishes from the sidebar.
- *
- * Because the stamp already says 17, check_or_create_schema() takes the "same version,
- * nothing to do" branch and never re-runs step_v16_to_v17. This step is deliberately
- * IDEMPOTENT: it adds only the columns that are actually missing, so both a broken v17
- * (one or two columns absent) and a complete v17 (all three present) upgrade cleanly.
- * Default 0 matches the original v17 contract (active / unknown idle). */
 static bool step_v17_to_v18(sqlite3 *db, char *err, size_t cap)
 {
-    /* One shape, three names: a broken v17 is missing some suffix of these columns.
-     * Fixed statements (no formatting/allocation) keep the repair trivially auditable. */
     static const char *const kAdd[] = {
         "ALTER TABLE groups ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE groups ADD COLUMN archived_at INTEGER NOT NULL DEFAULT 0",
@@ -760,17 +635,11 @@ static bool verify_v18(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* v18 -> v19: chat_bubbles goes from one escaped `line` column to typed columns
- * plus highlight_lang. The old line format is decoded with the shared C decoder
- * (edc_chat_bubble_decode_line) so migration bytes match the TUI's old reader.
- * Idempotent: if the table already has the new shape there is nothing to do. */
 static bool step_v18_to_v19(sqlite3 *db, char *err, size_t cap)
 {
     if (has_column(db, "chat_bubbles", "kind"))
-        return true; /* already split (idempotent) */
+        return true;
 
-    /* A fixture/database with no chat_bubbles table at all just needs the new
-     * table created; there are no legacy rows to convert. */
     if (!has_column(db, "chat_bubbles", "line"))
         return run_sql(db,
                        "CREATE TABLE IF NOT EXISTS chat_bubbles ("
@@ -798,7 +667,6 @@ static bool step_v18_to_v19(sqlite3 *db, char *err, size_t cap)
                  "create typed chat_bubbles", err, cap))
         return false;
 
-    /* Read old rows, decode each line, insert into the new table. */
     sqlite3_stmt *rd = NULL;
     sqlite3_stmt *wr = NULL;
     bool ok = false;
@@ -820,8 +688,6 @@ static bool step_v18_to_v19(sqlite3 *db, char *err, size_t cap)
         int pref = 0;
         if (!line || !edc_chat_bubble_decode_line(line, &kind, &pref, &task_id, &header, &content, &lang))
         {
-            /* Un-decodable legacy line: keep the row with empty fields rather
-             * than dropping history. Kind must be non-empty for the reader. */
             kind = strdup("sys");
             pref = 0; task_id = strdup(""); header = strdup(""); content = strdup("");
         }
@@ -877,13 +743,6 @@ static bool verify_v19(sqlite3 *db, char *err, size_t cap)
     return true;
 }
 
-/* ══ The registry ══════════════════════════════════════════════════════════════════
- * Ascending by `from`, terminated by from == 0. Adding a step is the whole cost of a
- * schema bump now; everything else (backup, transaction, stamp, verify) is the runner's.
- *
- * A step here is only half of a bump: EDC_SCHEMA_SQL in edc_state_store.c describes the
- * CURRENT shape and must change in the same commit, or a fresh workspace and a migrated
- * one disagree. tests/test_state_migrate.c asserts that they agree. */
 static const struct edc_migration EDC_MIGRATIONS[] = {
     {7, step_v7_to_v8, verify_v8},
     {8, step_v8_to_v9, verify_v9},
@@ -897,7 +756,7 @@ static const struct edc_migration EDC_MIGRATIONS[] = {
     {16, step_v16_to_v17, verify_v17},
     {17, step_v17_to_v18, verify_v18},
     {18, step_v18_to_v19, verify_v19},
-    {0, NULL, NULL}, /* terminator */
+    {0, NULL, NULL},
 };
 
 const struct edc_migration *edc_migrations(void)
@@ -905,8 +764,6 @@ const struct edc_migration *edc_migrations(void)
     return EDC_MIGRATIONS;
 }
 
-/* Look a step up in an arbitrary registry (the built-in one for production, a synthetic
- * one in tests). */
 static const struct edc_migration *find_in(const struct edc_migration *registry, int from)
 {
     if (!registry)
@@ -926,8 +783,6 @@ int edc_migration_lowest_version(void)
 {
     return EDC_MIGRATIONS[0].from;
 }
-
-/* ══ The runner ════════════════════════════════════════════════════════════════════ */
 
 bool edc_migrate_run(struct sqlite3 *db, const char *db_path, int from, char *err,
                      size_t err_cap)
@@ -968,9 +823,6 @@ bool edc_migrate_run_with(struct sqlite3 *db, const char *db_path, int from,
         return false;
     }
 
-    /* Every step in the chain must exist BEFORE anything is written. Discovering a hole
-     * halfway through a multi-step upgrade would leave the database at a version nobody
-     * planned for. */
     for (int v = from; v < target; v++)
     {
         if (!find_in(registry, v))
@@ -984,8 +836,6 @@ bool edc_migrate_run_with(struct sqlite3 *db, const char *db_path, int from,
         }
     }
 
-    /* Row counts before the first write, to prove afterwards that the migration moved the
-     * schema and not the data. */
     struct row_baseline rows[] = {
         {"sessions", 0}, {"groups", 0}, {"tasks", 0}, {"memo_entries", 0}, {"memo_events", 0},
     };
@@ -1003,8 +853,6 @@ bool edc_migrate_run_with(struct sqlite3 *db, const char *db_path, int from,
         return false;
     }
 
-    /* One transaction per step, with the version stamp inside it: a crash leaves the file
-     * at a complete version, never half-migrated. */
     int v = from;
     for (; v < target; v++)
     {
@@ -1034,21 +882,15 @@ bool edc_migrate_run_with(struct sqlite3 *db, const char *db_path, int from,
             goto failed;
         }
 
-        /* The step's own post-condition, outside the transaction: it inspects committed
-         * state, which is what the rest of the process will see. */
         if (m->verify && !m->verify(db, err, err_cap))
             goto failed;
 
         log_info("state_store: migrated schema v%d → v%d", v, v + 1);
     }
 
-    /* Fold the WAL so the upgraded database is one file again. */
     if (!run_sql(db, "PRAGMA wal_checkpoint(TRUNCATE)", "wal checkpoint", err, err_cap))
         goto failed;
 
-    /* The generic post-conditions: the migration moved the schema, not the data, and left
-     * a structurally sound file. What the step claims about its own shape is asserted by
-     * its verify callback above. */
     {
         char qerr[256] = {0};
         for (size_t i = 0; i < n_rows; i++)
@@ -1094,8 +936,6 @@ bool edc_migrate_run_with(struct sqlite3 *db, const char *db_path, int from,
 
 failed:
     {
-        /* `err` is the buffer the reason was written into, so it cannot also be an argument
-         * to the snprintf that overwrites it. Copy it out first. */
         char reason[512];
         snprintf(reason, sizeof reason, "%s",
                  (err && err[0]) ? err : "migration failed");

@@ -20,7 +20,7 @@ static struct edc_skill *edc_skill_new()
 {
     struct edc_skill *skill = g_new0(struct edc_skill, 1);
     skill->content = NULL;
-    skill->model_invocable = true; /* the default; `disable-model-invocation: true` opts out */
+    skill->model_invocable = true;
     return skill;
 }
 
@@ -68,7 +68,6 @@ void edc_skill_free(struct edc_skill *skill)
     free(skill);
 }
 
-/* Remember that |location| lost the name to |skill| (see struct edc_skill.shadowed). */
 static void edc_skill_add_shadowed(struct edc_skill *skill, const char *location)
 {
     int n = 0;
@@ -82,7 +81,6 @@ static void edc_skill_add_shadowed(struct edc_skill *skill, const char *location
 
 static bool edc_extract_skill_meta_and_content(const char *content, struct edc_skill *skill)
 {
-    /* YAML front matter: starts with ---\n, ends with \n--- */
     if (strncmp(content, "---\n", 4) != 0)
     {
         log_error("skill content has no YAML front matter prefix");
@@ -128,9 +126,6 @@ static bool edc_extract_skill_meta_and_content(const char *content, struct edc_s
         sdsfreesplitres(lines, line_count);
     }
 
-    /* `disable-model-invocation: true` in the front matter: the author says the MODEL must
-     * not reach for this skill on its own -- it stays out of the system prompt's skill list
-     * and only an explicit `/skill <name>` runs it. */
     struct edc_skill_meta_entry *dm = NULL;
     HASH_FIND_STR(skill->meta, "disable-model-invocation", dm);
     if (dm && dm->value)
@@ -144,11 +139,11 @@ static bool edc_extract_skill_meta_and_content(const char *content, struct edc_s
 
     const char *body_start = meta_end;
     if (body_start[0] == '\n')
-        body_start++; /* skip the leading \n of the delimiter */
+        body_start++;
     if (strncmp(body_start, "---\n", 4) == 0)
-        body_start += 4; /* skip "---\n" */
+        body_start += 4;
     else if (strncmp(body_start, "---", 3) == 0)
-        body_start += 3; /* skip "---" at end of file */
+        body_start += 3;
 
     sds tmp = sdsnew(body_start);
     skill->content = sdstrim(tmp, " \t\r\n");
@@ -157,17 +152,12 @@ static bool edc_extract_skill_meta_and_content(const char *content, struct edc_s
     return true;
 }
 
-/* A SKILL.md is documentation, often with examples; still bounded, because the model can
- * write into workspace/skills and a bare `/skill` walks every one of them. */
 #define EDC_SKILL_MAX_BYTES (512 * 1024)
 
 static struct edc_skill *edc_skill_load(const char *name, const char *file_path, const char *dir,
                                         const struct edc_config *conf)
 {
     EdcError *gerror = NULL;
-    /* |dir| is the skills directory this one was found under: a symlinked SKILL.md, a
-     * hardlink, or a directory symlinking out of it, is refused -- and the sandbox DENY
-     * list applies (the rw/ro lists do not; these roots live outside them by design). */
     struct edc_path_rules rules = {
         .root = dir,
         .refuse_symlink = true,
@@ -194,7 +184,7 @@ static struct edc_skill *edc_skill_load(const char *name, const char *file_path,
     else
     {
         if (gerror && gerror->message)
-            log_warn("skill '%s': %s", name, gerror->message); /* refusal, not absence */
+            log_warn("skill '%s': %s", name, gerror->message);
         edc_error_free(gerror);
     }
     return NULL;
@@ -236,8 +226,6 @@ UT_array *edc_skills_load(const char *dir_path, const struct edc_config *conf)
     return skills;
 }
 
-/* ── Over the resource roots (edc_resources.h) ─────────────── */
-
 static struct edc_skill *edc_skills_find(UT_array *skills, const sds name)
 {
     for (size_t i = 0; i < utarray_len(skills); i++)
@@ -249,9 +237,6 @@ static struct edc_skill *edc_skills_find(UT_array *skills, const sds name)
     return NULL;
 }
 
-/* Roots in order, first name wins -- so the workspace shadows a migrated skill of the same
- * name, and `skill->source` names the root it came from. A root may keep its skills in
- * `skills/` or `skill/` (both spellings are read). */
 UT_array *edc_skills_load_roots(const UT_array *roots, const struct edc_config *conf)
 {
     UT_array *out;
@@ -283,9 +268,6 @@ UT_array *edc_skills_load_roots(const UT_array *roots, const struct edc_config *
                 struct edc_skill *winner = edc_skills_find(out, sk->name);
                 if (winner)
                 {
-                    /* Same name from a later (less specific) root: the first one wins, but
-                     * SAY SO -- a user editing the shadowed file would otherwise never
-                     * learn their change has no effect. */
                     log_warn("skill '%s': %s is shadowed by %s", sk->name, sk->location ? sk->location : "?",
                              winner->location ? winner->location : "?");
                     edc_skill_add_shadowed(winner, sk->location);
@@ -296,7 +278,7 @@ UT_array *edc_skills_load_roots(const UT_array *roots, const struct edc_config *
                 sk->source = sdsdup(root->path);
                 utarray_push_back(out, &sk);
             }
-            utarray_free(one); /* the array only: its elements moved into |out| */
+            utarray_free(one);
         }
     }
 

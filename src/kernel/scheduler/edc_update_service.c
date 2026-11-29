@@ -6,32 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* One check per launch, off every thread that matters.
- *
- * The worker blocks for up to one timeout, so it cannot be the UI thread and cannot be the
- * actor runner's loop -- either would freeze the interface for the length of a network
- * timeout. It gets its own thread (the HTTPS client runs its own loop inside
- * edc_update_check), and the result is posted back with uv_async. That is the same shape the
- * device tools use for background I/O.
- *
- * The delay before the request is load-bearing rather than cosmetic: at launch the model
- * request is in flight, and a check competing with it delays the first thing the user sees.
- * A semaphore makes the worker wait for the timer instead of merely postponing the report.
- */
-
+/* One check per launch, off every thread that matters. The worker blocks for up to one timeout,
+ * so it cannot be the UI thread nor the actor loop; it gets its own thread and posts the result
+ * back with uv_async. The delay before the request is load-bearing, not cosmetic: a semaphore
+ * makes the worker WAIT for the timer rather than merely postponing the report. */
 struct edc_update_service
 {
     uv_thread_t worker;
     bool worker_started;
-    uv_sem_t go; /* posted by the delay timer (or by stop) to release the worker */
+    uv_sem_t go;
     bool sem_ready;
 
-    uv_async_t found; /* on the caller's loop */
-    uv_timer_t delay; /* on the caller's loop */
-    bool found_ready; /* the handle was initialised */
+    uv_async_t found;
+    uv_timer_t delay;
+    bool found_ready;
     bool delay_ready;
     bool handles_closing;
-    int closes_needed; /* how many close callbacks to wait for before freeing */
+    int closes_needed;
     int closes_done;
 
     sds cacert;
@@ -39,8 +30,6 @@ struct edc_update_service
     sds current_version;
     bool allow_pre;
 
-    /* Worker writes, loop thread reads in update_on_async. uv_async is the barrier between
-     * them, and the values are read exactly once. */
     sds found_tag;
     sds found_asset;
     bool has_result;
@@ -60,7 +49,7 @@ static void update_worker(void *arg)
     diag.outcome = EDC_UPDATE_UP_TO_DATE;
     diag.http_status = 0;
     const bool found = edc_update_check_ex(svc->cacert, svc->api_url, svc->current_version, svc->allow_pre,
-                                           1u << 20 /* body cap */, 10000 /* ms */, &tag, &asset, &diag);
+                                           1u << 20 , 10000 , &tag, &asset, &diag);
     if (found)
     {
         svc->found_tag = tag;
@@ -70,14 +59,6 @@ static void update_worker(void *arg)
         return;
     }
 
-    /* Silent to the user by design: a timeout, a rate limit and a malformed body are not
-     * events the user can act on, and the next launch tries again. The REASON is still worth
-     * recording, because "nothing to offer" was the line that made a 403 indistinguishable
-     * from an up-to-date install while debugging exactly this -- silent is not the same as
-     * unrecorded. `edgeclaw --update-check` prints the same distinction for a human.
-     *
-     * The phrasing lives in edc_update_outcome_name(); a switch here would be a second copy of
-     * that mapping, in the one caller nobody can observe. */
     log_debug("update check: %s (http %d)", edc_update_outcome_name(diag.outcome), diag.http_status);
     if (tag)
         sdsfree(tag);
@@ -104,17 +85,15 @@ static void update_on_delay(uv_timer_t *handle)
     uv_sem_post(&svc->go);
 }
 
-/* The loop has finished closing a handle. The service is freed only when BOTH closes have
- * come back: uv_close is asynchronous, so freeing the struct from stop() left libuv reading
- * a freed handle in uv__run_closing_handles -- which is exactly the heap-use-after-free ASan
- * reported. */
+/* Freed only when BOTH closes have come back: uv_close is asynchronous, so freeing the struct
+ * from stop() left libuv reading a freed handle in uv__run_closing_handles -- the
+ * heap-use-after-free ASan reported. The second close to arrive does the teardown. */
 static void update_close_cb(uv_handle_t *handle)
 {
     struct edc_update_service *svc = handle->data;
     if (!svc)
         return;
 
-    /* Both handles share the struct; the second close to arrive does the teardown. */
     if (++svc->closes_done < svc->closes_needed)
         return;
 
@@ -133,7 +112,7 @@ void edc_update_service_stop(struct edc_update_service *svc)
     if (!svc)
         return;
 
-    /* Release a worker parked on the semaphore before joining, or the join waits for a delay
+    /* Release a worker parked on the semaphore BEFORE joining, or the join waits for a delay
      * that will never fire. Posting twice is harmless: the worker waits once. */
     if (svc->sem_ready)
         uv_sem_post(&svc->go);
@@ -141,17 +120,16 @@ void edc_update_service_stop(struct edc_update_service *svc)
     if (svc->worker_started)
         uv_thread_join(&svc->worker);
 
-    /* Close, do not destroy: these are loop handles and libuv owns them until the loop has
-     * drained. Guarded by the initialised flags, because stop() is also the failure path out
-     * of start() -- closing a handle that was never initialised is undefined, and
-     * uv_close on a half-built struct is how this would crash rather than fail. */
+    /* Close, do not destroy: loop handles belong to libuv until the loop drains. Guarded by the
+     * initialised flags, because stop() is also the failure path out of start() and closing a
+     * handle that was never initialised is undefined. */
     if (!svc->handles_closing)
     {
         svc->handles_closing = true;
         int closing = 0;
         if (svc->delay_ready && !uv_is_closing((uv_handle_t *)&svc->delay))
         {
-            svc->delay.data = svc; /* the callback reads it back */
+            svc->delay.data = svc;
             uv_close((uv_handle_t *)&svc->delay, update_close_cb);
             closing++;
         }
@@ -163,15 +141,11 @@ void edc_update_service_stop(struct edc_update_service *svc)
         }
         if (closing > 0)
         {
-            /* The closes own the struct from here: freeing it now is the bug ASan caught, so
-             * the last close callback does it (see update_close_cb). */
             svc->closes_needed = closing;
             return;
         }
     }
 
-    /* Nothing was armed (a failure path out of start(), or a second call): no handle will
-     * call back, so release here. */
     sdsfree(svc->cacert);
     sdsfree(svc->api_url);
     sdsfree(svc->current_version);
@@ -208,7 +182,6 @@ struct edc_update_service *edc_update_service_start(uv_loop_t *loop, const char 
 
     if (uv_sem_init(&svc->go, 0) != 0)
     {
-        /* Nothing to release: no worker, nothing armed. Free the strings and go. */
         sdsfree(svc->cacert);
         sdsfree(svc->api_url);
         sdsfree(svc->current_version);
@@ -217,8 +190,6 @@ struct edc_update_service *edc_update_service_start(uv_loop_t *loop, const char 
     }
     svc->sem_ready = true;
 
-    /* An update check that cannot be armed is a check that does not happen -- not an error at
-     * startup. Each of these paths logs at debug and returns NULL. */
     if (uv_async_init(loop, &svc->found, update_on_async) != 0)
     {
         edc_update_service_stop(svc);
@@ -243,7 +214,6 @@ struct edc_update_service *edc_update_service_start(uv_loop_t *loop, const char 
     }
     svc->worker_started = true;
 
-    /* Armed from the loop thread, which is the thread that owns the timer. */
     uv_timer_start(&svc->delay, update_on_delay, delay_ms, 0);
     return svc;
 }

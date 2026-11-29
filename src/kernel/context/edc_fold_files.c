@@ -4,8 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ── storage ───────────────────────────────────────────────── */
-
 struct edc_fold_files *edc_fold_files_new(void)
 {
     struct edc_fold_files *f = calloc(1, sizeof(*f));
@@ -42,8 +40,6 @@ size_t edc_fold_files_count(const struct edc_fold_files *f)
     return f ? (f->modified_n + f->read_n) : 0;
 }
 
-/* ── list primitives ───────────────────────────────────────── */
-
 static int list_index_of(char **list, size_t n, const char *path)
 {
     for (size_t i = 0; i < n; i++)
@@ -54,7 +50,6 @@ static int list_index_of(char **list, size_t n, const char *path)
     return -1;
 }
 
-/* Append |path| unless present. Returns 0 on allocation failure. */
 static int list_append_unique(char ***list, size_t *n, const char *path)
 {
     if (!path || !*path)
@@ -72,8 +67,7 @@ static int list_append_unique(char ***list, size_t *n, const char *path)
     return 1;
 }
 
-/* Keep only the newest |max| entries (the oldest are at the FRONT: the list is in
- * first-seen order). */
+/* Both lists are capped: these track a fold round's file touches and must not grow with history. */
 static void list_cap(char ***list, size_t *n, size_t max)
 {
     if (*n <= max)
@@ -85,7 +79,6 @@ static void list_cap(char ***list, size_t *n, size_t max)
     *n = max;
 }
 
-/* Remove |path| from the list if present (frees the slot, preserves order). */
 static void list_remove(char ***list, size_t *n, const char *path)
 {
     const int at = list_index_of(*list, *n, path);
@@ -96,12 +89,6 @@ static void list_remove(char ***list, size_t *n, const char *path)
     (*n)--;
 }
 
-/* Read-only access to the two lists, in stored order.
- *
- * The first version of the persistence layer iterated the struct's arrays itself and got the
- * SHAPE wrong (it treated the tracked lists as one flat array of paths, while the module
- * keeps two). Another copy of "how this is laid out" is how that happens, so readers outside
- * this file go through here. */
 size_t edc_fold_files_modified_count(const struct edc_fold_files *f)
 {
     return f ? f->modified_n : 0;
@@ -148,9 +135,6 @@ void edc_fold_files_merge(struct edc_fold_files *dst, const struct edc_fold_file
             edc_fold_files_add_read(dst, src->read[i]);
     }
 
-    /* A file that was read and later edited is not "read-only": it belongs in the
-     * modified list only. Without this, the model sees the same path in both blocks and
-     * cannot tell which one is current. */
     for (size_t i = 0; i < dst->read_n;)
     {
         if (list_index_of(dst->modified, dst->modified_n, dst->read[i]) >= 0)
@@ -163,19 +147,6 @@ void edc_fold_files_merge(struct edc_fold_files *dst, const struct edc_fold_file
     list_cap(&dst->read, &dst->read_n, EDC_FOLD_MAX_TRACKED_FILES);
 }
 
-/* ── text: the projection ──────────────────────────────────── */
-
-/* Drop every "<tag> ... </tag>" block from |text|.
- *
- * The reason it is needed: on every re-fold the corpus carries `<previous-summary>`
- * (the old memory) and the instruction asks for a complete new summary, so the model
- * echoing our own blocks back is NORMAL. The blocks are appended below from the
- * structure, so an echoed copy would duplicate them.
- *
- * Note the `head = sdscatsds(head, tail)` -- sdscatsds returns its FIRST argument
- * (possibly realloc'd), so `head` IS the buffer we continue with. An earlier version
- * assigned and then freed `head`, which freed the very string the next iteration's
- * strstr() read (use-after-free, reachable on the first echoed block). */
 static sds strip_block(sds text, const char *tag)
 {
     if (!text)
@@ -209,8 +180,6 @@ sds edc_fold_files_body(const char *summary)
     sds body = sdsnew(summary ? summary : "");
     body = strip_block(body, "read-files");
     body = strip_block(body, "modified-files");
-    /* Only spaces and newlines: a trailing TAB is left alone, exactly as before, because
-     * the bytes the model sees must not change for anything already folded. */
     while (sdslen(body) > 0 && (body[sdslen(body) - 1] == '\n' || body[sdslen(body) - 1] == ' '))
         sdsrange(body, 0, -2);
     return body;
@@ -233,8 +202,6 @@ sds edc_fold_files_render(const char *body, const struct edc_fold_files *f)
             out = sdscatprintf(out, "%s\n", f->modified[i]);
         out = sdscat(out, "</modified-files>");
     }
-    /* Unconditional: the memory is one message either way, and its last byte must not
-     * depend on whether any file was touched. */
     return sdscat(out, "\n");
 }
 
@@ -243,21 +210,16 @@ int64_t edc_fold_files_token_estimate(const struct edc_fold_files *f)
     if (!f || (f->read_n == 0 && f->modified_n == 0))
         return 0;
     int64_t est = 0;
-    /* The tags and the blank line before each block, then the paths. The constant is
-     * small and only ever used to decide when to fold, so precision is not the point --
-     * forgetting the blocks entirely is. */
     if (f->read_n > 0)
-        est += 8; /* "\n\n<read-files>\n" + "</read-files>" */
+        est += 8;
     if (f->modified_n > 0)
-        est += 12; /* "\n\n<modified-files>\n" + "</modified-files>" */
+        est += 12;
     for (size_t i = 0; i < f->read_n; i++)
         est += (int64_t)(strlen(f->read[i]) / 4) + 1;
     for (size_t i = 0; i < f->modified_n; i++)
         est += (int64_t)(strlen(f->modified[i]) / 4) + 1;
     return est;
 }
-
-/* ── persistence ───────────────────────────────────────────── */
 
 static cJSON *list_to_json(char **list, size_t n)
 {

@@ -9,8 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Lazy, module-level cache of the parsed catalog (see edc_models.h). */
-
 static cJSON *g_root = NULL;
 static char **g_provider_ids = NULL;
 static size_t g_provider_count = 0;

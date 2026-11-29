@@ -17,21 +17,10 @@
 #include "edc_turn.h"
 #include "log.h"
 #include "utlist_fix.h"
-#include <inttypes.h> /* PRId64 / PRIu64 */
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* L1 fold: finished tasks' turns -> group memory.
- *
- * Triggered when unfolded messages reach the threshold (default 200); the fold
- * itself summarizes only the oldest half, so half the memory stays detailed.
- * Only turns are folded, never task->output. The prompt building and threshold
- * logic are unchanged from the old memory_actor. */
-
-/* Fold task system prompt: the summary is a **separate one-shot call**,
- * not a continuation of the conversation, so the prompt has to forbid continuing
- * or answering it. The request builder puts it in front of the fold prompt
- * (edc_llm_request); the fold task shares no group context. */
 static const char *kFoldSystemPrompt =
     "You are a context summarization assistant. Read the transcript and produce (or update) a structured "
     "summary of it. Do NOT continue the conversation, do NOT answer anything in it, and do NOT call tools. "
@@ -42,15 +31,6 @@ const char *edc_group_fold_system_prompt(void)
     return kFoldSystemPrompt;
 }
 
-/* ── Summary prompt (P2b) ────────────────────────────────────────────────
- * One independent request, assembled in two parts:
- *   <group-transcript> corpus </group-transcript>
- *   [<previous-summary> old memory </previous-summary>]  <- old memory = iterative update
- *   {first-time / iterative} instruction
- *   [Additional focus: <focus>]                          <- /group fold's focus term
- * The first time uses the full six-section format; iteration asks to "keep what still
- * holds + merge incrementally + reorder Next Steps" and outputs the COMPLETE new
- * summary -- landing replaces (`group->memory = output`), never concatenates. */
 static const char *kInitialSummaryInstruction =
     "Summarize the transcript above as markdown with exactly these sections:\n"
     "\n"
@@ -83,18 +63,6 @@ static const char *kInitialSummaryInstruction =
     "\n"
     "Keep every section concise. Preserve exact file paths, function names and error messages.";
 
-/* The split turn: when the corpus ends on an UNFINISHED turn, the memory must
- * additionally carry "where that turn got to", or the resuming half sees only a
- * conversation-level summary and does not know what it is taking over.
- *
- * One call, not two: summary and turn context share the same max_tokens
- * (EDC_FOLD_SUMMARY_MAX_TOKENS = 0.8 x reserve), where a dedicated second call would
- * buy the turn prefix a budget of its own. The merge format is:
- *   {history summary}
- *   ---
- *   **Turn Context (split turn):**
- *   {turn prefix}
- */
 static const char *kSplitTurnInstruction =
     "\n\nThe transcript also ends in the middle of a turn that continues afterwards (a split turn). "
     "After the sections above, add a `---` separator and then:\n"
@@ -110,29 +78,6 @@ static const char *kUpdateSummaryInstruction =
     "and \"Critical Context\", and keep the same sections. Preserve exact file paths, function names and error "
     "messages. Output the complete updated summary, not a diff.";
 
-/* ── Folding is a barrier ────────────────────────────────────
- *
- * A fold reads the whole group's turns and writes group->memory. If the group's tasks
- * are still advancing (committing turns, appending group history), the fold sees no
- * stable snapshot -- and the next request's context would burst the window. So the
- * fold YIELDS NOTHING: at fold start every non-terminal member is hung on the fold
- * task (SEQUENCE) and parks in AWAIT_DEPS until the fold lands:
- *   - READY / AWAIT_DEPS members: edc_task_add_dependency attaches the edge directly
- *     (a READY task goes to AWAIT_DEPS);
- *   - members already in flight (AWAIT_EXEC / AWAIT_TOOLS): NOT interrupted (this round
- *     was sent / the tool is running). The edge still attaches and takes effect at
- *     their next request boundary -- in tool_done the executor sees
- *     edc_task_has_unresolved_deps true, sends no next LLM request and parks in
- *     AWAIT_DEPS (B1: tool results are still received, only the next request is
- *     blocked). After the fold lands it is redispatched with compressed context.
- * Inputs arriving while a fold is in flight / tasks released back, are caught by the
- * edc_group_fold_holds_group gate (they are READY, not in a dep).
- *
- * The fold task is now an ORDINARY PERSISTED task (sink = GROUP_MEMORY, lifetime =
- * PERSISTENT), so its dep edges persist with the members and read back after a restart;
- * a restart-interrupted fold task is set back to ready at load and redispatched by the
- * scan (see edc_state_serializer.c). */
-
 bool edc_group_fold_in_flight(struct edc_task_group *group)
 {
     if (!group || !group->session)
@@ -144,11 +89,6 @@ bool edc_group_fold_in_flight(struct edc_task_group *group)
     struct edc_task *t;
     LL_FOREACH2(sys->members, t, group_next)
     {
-        /* This group is folding (GROUP_MEMORY) or CURATING (SESSION_MEMORY) = a
-         * non-terminal memory task is working on it => all group work stops. Unified
-         * into one rule: L2 and the fold are built together, so "members resume only
-         * after curation" holds for ALL members (including those that joined the group
-         * mid-flight -- they have no explicit dep edge and are held by this predicate). */
         if (edc_task_is_memory_sink(t) && t->sink_group == group && !edc_task_is_completed(t) &&
             !edc_task_is_cancelled(t) && !edc_task_has_failed(t))
             return true;
@@ -156,12 +96,9 @@ bool edc_group_fold_in_flight(struct edc_task_group *group)
     return false;
 }
 
+/* Attach the FOLD_HOLD barrier to |task| while a round is in flight or held. */
 int edc_group_fold_hold_task(struct edc_task *task)
 {
-    /* The maintenance rounds themselves are never held (their own barrier must not grab them).
-     * NOTE: a FINISHED task is deliberately NOT skipped: the resume door hands us exactly those
-     * (INTERRUPTED / ERROR / CANCELLED all count as finished), and holding them is the point --
-     * resume then parks them at READY until the round ends. */
     if (!task || !task->group || !task->group->session)
         return 0;
     if (edc_task_is_memory_sink(task))
@@ -177,14 +114,8 @@ int edc_group_fold_hold_task(struct edc_task *task)
     {
         if (t == task || edc_task_is_finished(t))
             continue;
-        /* L1 (the fold) and L2 (its curation) both carry sink_group == the folded group, and
-         * the members wait for BOTH: L1 produces the memory, L2 reconciles it into the index. */
         if (!edc_task_is_memory_sink(t) || t->sink_group != task->group)
             continue;
-        /* Only L1 (GROUP_MEMORY) gets the sticky FOLD_HOLD: that is the edge a failed
-         * round keeps and the retry rebinds. The chained L2 curation uses the ordinary
-         * BARRIER -- it is released by its source ending either way (a dead curation
-         * must not permanently freeze a task that joined mid-round). */
         edc_task_dep_type type =
             (t->sink == EDC_SINK_GROUP_MEMORY) ? TASK_DEP_FOLD_HOLD : TASK_DEP_BARRIER;
         if (edc_task_add_dependency(task, t, type))
@@ -195,31 +126,19 @@ int edc_group_fold_hold_task(struct edc_task *task)
 
 bool edc_group_fold_is_volume_failure(int task_fail)
 {
-    /* TRANSPORT is http_status == 0: DNS/TCP/TLS OR the 300s non-streaming timeout.
-     * The real DB's failure census (m148) is dominated by the latter, so treating the
-     * whole class as "shrink the corpus" is the only workable classification today;
-     * a pure network blip costs one extra halving and nothing else. Auth / rate limit /
-     * other 4xx never get better by sending less text, and must not consume the
-     * three-attempt budget. NONE covers landing-semantic failures (empty summary,
-     * unresolved cut), which are corpus problems by definition. */
     return task_fail == EDC_FAIL_NONE || task_fail == EDC_FAIL_TRANSPORT ||
            task_fail == EDC_FAIL_CONTEXT_OVERFLOW;
 }
 
+/* Halve this group's corpus budget after a failed round. Called from the *_note_failure hooks,
+ * never from build_prompt: a retry of a byte-identical corpus fails identically forever. */
 void edc_group_fold_note_failure(struct edc_task_group *group)
 {
     if (!group)
         return;
     group->fold_held = true;
-    /* Cap the streak: a manual fold / new task may restart a group that is already at
-     * the cap, and another failure must keep it held rather than count to 4, 5, ...
-     * (all the gates use >= EDC_FOLD_MAX_FAILURES; keeping the number at the cap just
-     * makes `/group info` honest). The corpus budget still shrinks on every failure
-     * (down to its floor), regardless of the counter. */
     if (group->fold_failures < EDC_FOLD_MAX_FAILURES)
         group->fold_failures++;
-    /* Retry SMALLER, not byte-identical: the next round must not rebuild the same
-     * corpus that just timed out. Shared with the L2 extraction failures. */
     edc_group_fold_shrink_corpus(group);
     if (group->fold_failures >= EDC_FOLD_MAX_FAILURES)
         log_error("L1 fold: group %s failed %d times in a row — automatic retries stop here; the fold "
@@ -241,36 +160,22 @@ void edc_group_fold_note_progress(struct edc_task_group *group)
                  group->fold_failures);
         group->fold_failures = 0;
     }
-    /* A successful landing is the ONLY proof the corpus size is workable again.
-     * Neither starting a retry, a manual fold, nor new content may restore the full
-     * cap: those are triggers, not evidence. */
     group->fold_corpus_budget = 0;
 }
 
+/* The token axis is the ONLY axis. A <= 0 window here means a broken config: refuse to fold rather
+ * than guess (edc_init_env normally repairs it). Archived groups are refused too -- no automatic
+ * background work on retired history. */
 bool edc_group_fold_due(struct edc_task_group *group, const struct edc_config *conf)
 {
     if (!group || edc_task_group_count_foldable(group) == 0)
         return false;
-    /* Archived (retired) groups are never auto-folded: retirement means their history
-     * must not spawn new background work. Manual `/group fold` calls fold_start directly
-     * and never asks this predicate, so it stays available on an archived group. */
     if (edc_task_group_is_archived(group))
         return false;
 
-    /* A held fold (ANY failed round, volume-related or not) suspends window-based
-     * automatic folding: the shrink-and-retry chain is driven explicitly after each
-     * failure while under the cap, and once the cap is hit ONLY /group fold or a new
-     * task joining the group may restart it. Without this gate "fail -> group still
-     * due -> retry unchanged" is a perpetual motion machine: measured ~one real call
-     * every ~40s, members parked over and over. */
     if (group->fold_held || group->fold_failures >= EDC_FOLD_MAX_FAILURES)
         return false;
 
-    /* The only predicate = the token axis (the message-count axis is fully retired).
-     * config's default window is 1M and "<= 0" is repaired to the default at init, so a
-     * count branch would be unreachable dead code. When the window still cannot be read
-     * (a hand-edited config), do NOT fold: not knowing the window is no reason to fold
-     * blindly, and manual /group fold is always available. */
     int window = conf ? conf->context_window : 0;
     if (window <= 0)
         return false;
@@ -278,6 +183,8 @@ bool edc_group_fold_due(struct edc_task_group *group, const struct edc_config *c
     return ctx > (int64_t)window - EDC_FOLD_RESERVE_TOKENS;
 }
 
+/* Scans every session, so a background session folds too, not only when switched back to. Starts at
+ * most one fold; |*out_session| (optional) names the session whose group was folded. */
 bool edc_group_fold_try(struct edc_scheduler *sched, struct edc_session_manager *sessions, struct edc_config *conf,
                         struct edc_session **out_session)
 {
@@ -286,8 +193,6 @@ bool edc_group_fold_try(struct edc_scheduler *sched, struct edc_session_manager 
     if (!sched || !sessions)
         return false;
 
-    /* Scan every session (a background session folds too) and fold at most one
-     * group at a time. */
     struct edc_session_manager *sm = sessions;
     for (int si = 0; si < sm->session_count; si++)
     {
@@ -307,13 +212,11 @@ bool edc_group_fold_try(struct edc_scheduler *sched, struct edc_session_manager 
             {
                 log_info("L1 fold trigger: group %s foldable=%zu unfolded=%zu (window=%d)", edc_id_str(g->group_id),
                          foldable, unfolded, conf ? conf->context_window : 0);
-                /* Not startable right now (a member is still running) → keep looking
-                 * at this session's other groups instead of declaring one started. */
                 if (edc_group_fold_start(sched, sess, g, NULL))
                 {
                     if (out_session)
                         *out_session = sess;
-                    return true; /* fold one group at a time */
+                    return true;
                 }
             }
             if (foldable > 0 || unfolded > 0)
@@ -325,34 +228,16 @@ bool edc_group_fold_try(struct edc_scheduler *sched, struct edc_session_manager 
     return false;
 }
 
-/* ── Selection (P2a-4): keep keep_recent of detail from the tail, older goes to the
- * corpus ──────────────────────────────────────────────────────────────────────
- *
- * Content order = completed members by completion_seq, with IN-FLIGHT ones last (their
- * content is newest); inside a member by turn order, inside a turn by message order, and
- * only the unfolded span (after turn->folded_prefix) counts. The cut always lands on a
- * message boundary: a message goes wholly to the corpus or stays wholly as detail.
- *
- * P2a-4a folds only COMMITTED turns (task->turns); an in-flight task's active turn is
- * not among them -- it is uncommitted and the request side carries it. Cutting inside it
- * is P2a-4b. */
-
 struct fold_piece
 {
     struct edc_task *task;
     struct edc_turn *turn;
-    size_t turn_index; /* index in the member's turns queue (used to find the same turn at landing) */
-    size_t msg_index;  /* absolute index within that turn */
-    /* The message itself, owned by this piece. It used to be dereferenced from the turn's
-     * in-memory queue; with messages in the store the piece holds the copy it was built
-     * from, and the collector frees them all when it is done. */
+    size_t turn_index;
+    size_t msg_index;
     cJSON *msg;
     int64_t tokens;
 };
 
-/* Flatten a turn's UNFOLDED span into that column. turn_index = the turn's index in the
- * member's turns queue; an in-flight active turn uses the EDC_FOLD_CUT_ACTIVE_TURN
- * sentinel. */
 static void push_pieces(struct fold_piece **ps, size_t *cnt, size_t *cap, struct edc_task *t, struct edc_turn *turn,
                         size_t turn_index)
 {
@@ -375,12 +260,11 @@ static void push_pieces(struct fold_piece **ps, size_t *cnt, size_t *cap, struct
         fp->turn = turn;
         fp->turn_index = turn_index;
         fp->msg_index = mi;
-        fp->msg = msg; /* owned by the piece */
+        fp->msg = msg;
         fp->tokens = edc_token_estimate_msg(msg);
     }
 }
 
-/* Free the column: every piece owns the message copy it was built from. */
 static void free_pieces(struct fold_piece *ps, size_t cnt)
 {
     if (!ps)
@@ -391,9 +275,6 @@ static void free_pieces(struct fold_piece *ps, size_t cnt)
     free(ps);
 }
 
-/* Whether a piece's role is "tool" (a tool result). A cut never lands on a tool
- * result -- with its assistant(tool_calls) folded away it becomes an orphan and the
- * whole request fails. */
 static bool piece_is_tool_result(const struct fold_piece *fp)
 {
     cJSON *m = fp->msg;
@@ -401,7 +282,6 @@ static bool piece_is_tool_result(const struct fold_piece *fp)
     return role && cJSON_IsString(role) && strcmp(role->valuestring, "tool") == 0;
 }
 
-/* Flatten members' unfolded messages into one column (content order). */
 static size_t collect_pieces(struct edc_task *const *members, size_t n, struct fold_piece **out)
 {
     struct fold_piece *ps = NULL;
@@ -412,12 +292,6 @@ static size_t collect_pieces(struct edc_task *const *members, size_t n, struct f
         for (size_t qi = t->turns.head; qi < t->turns.tail; qi++)
             push_pieces(&ps, &cnt, &cap, t, t->turns.data[qi], qi);
 
-        /* In-flight member (P2a-4b): the active turn is uncommitted but is the NEWEST
-         * content. Folding its prefix is the split turn -- after landing the request
-         * starts after turn->folded_prefix (req->turn_begin lights up). Only ALIVE
-         * members count as in-flight: an INTERRUPTED / CANCELLED half-turn is
-         * not part of the current conversation and takes the normal path when it
-         * resumes. */
         if (t->life == EDC_LIFE_ALIVE && t->active_turn)
             push_pieces(&ps, &cnt, &cap, t, t->active_turn, EDC_FOLD_CUT_ACTIVE_TURN);
     }
@@ -425,37 +299,6 @@ static size_t collect_pieces(struct edc_task *const *members, size_t n, struct f
     return cnt;
 }
 
-/* ── File tracking (R5b) ──────────────────────────────────────────────────────
- *
- * A fold drops the turns it summarizes, and with them the tool calls that named the files
- * the task read and changed. What survives is a narrative: the model knows what happened but
- * not where it happened, so a long task re-reads files it already read and cannot answer
- * "what did you change".
- *
- * The summary therefore ends with two blocks:
- *
- *   <read-files>
- *   src/a.c
- *   </read-files>
- *   <modified-files>
- *   src/b.c
- *   </modified-files>
- *
- * The content is EXTRACTED FROM THE TOOL CALLS in code, never asked of the model: extraction
- * is deterministic, cumulative across folds, and cannot be forgotten halfway through a
- * summary.
- *
- * The lists themselves are DATA (`struct edc_fold_files`, edc_fold_files.h) and live on the
- * GROUP, not in the memory text: the two blocks above are that data's projection, rendered
- * fresh on every request. Keeping the data out of the text is what stops a summary that
- * rewrites a block from corrupting the accumulated list. */
-
-/* The file a tool call names, classified: reader (read_file) or writer (write_file /
- * edit_file). Everything else is ignored -- `list_dir` names a DIRECTORY (a directory in a
- * file list is noise and a directory listing is not tracked either), device_* paths are on
- * the device,
- * crontab/todo have no paths, and guessing would pollute a list that travels in every
- * request from now on. */
 static void collect_tool_call_file(cJSON *call, struct edc_fold_files *files)
 {
     cJSON *fn = cJSON_GetObjectItem(call, "function");
@@ -470,7 +313,6 @@ static void collect_tool_call_file(cJSON *call, struct edc_fold_files *files)
     if (!is_read && !is_write)
         return;
 
-    /* On the wire `arguments` is a JSON *string*; tolerate an object for hand-built history. */
     cJSON *parsed = cJSON_IsString(args) ? cJSON_Parse(args->valuestring) : args;
     cJSON *path = parsed ? cJSON_GetObjectItem(parsed, "path") : NULL;
     if (path && cJSON_IsString(path))
@@ -493,9 +335,6 @@ static void collect_message_files(cJSON *msg, struct edc_fold_files *files)
     cJSON_ArrayForEach(call, calls) collect_tool_call_file(call, files);
 }
 
-/* A newline-separated view of one list (NULL when empty), for the callers that want text
- * rather than the structure (`/group files`, `/group info`). This is a projection, not a
- * parse: the bytes come from OUR arrays, never from a model-written string. */
 static sds list_to_text(char *const *list, size_t n)
 {
     if (!list || n == 0)
@@ -516,8 +355,11 @@ int edc_group_fold_tracked_files(const struct edc_task_group *group, sds *out_re
     return (int)edc_fold_files_count(files);
 }
 
-/* The implementation; the public wrapper below keeps its three-argument shape for the tests
- * and callers that only want the prompt. */
+/* Prompt and cut are computed together, from ONE pass, so the corpus sent and the prefix applied
+ * can never disagree. Selection walks the unfolded messages newest-first, keeping the newest
+ * KEEP_RECENT as detail; the cut lands on a message boundary. A group under that budget folds the
+ * oldest half instead, or a small group could never fold. The corpus is then capped, moving the cut
+ * back until what is sent can be compressed in one call. */
 static sds fold_build_prompt(struct edc_task_group *group, const char *focus, struct edc_fold_cut *out_cut,
                              struct edc_fold_scope *out_scope, struct edc_fold_files **out_files)
 {
@@ -551,10 +393,6 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
     for (size_t i = 0; i < cnt; i++)
         total += ps[i].tokens;
 
-    /* How many messages to keep as detail: a 20k-token tail. When the
-     * whole group is under that budget (a small group whose corpus is smaller than its
-     * summary, or a manual /group fold on a tiny group) there is no "window" to compare
-     * -- compress the oldest half, or a small group would never fold. */
     size_t keep = 0;
     if (total <= EDC_FOLD_KEEP_RECENT_TOKENS)
     {
@@ -573,18 +411,10 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
             if (acc >= EDC_FOLD_KEEP_RECENT_TOKENS)
                 break;
         }
-        keep = (k < cnt) ? k : cnt - 1; /* fold at least one, or the fold is pointless */
+        keep = (k < cnt) ? k : cnt - 1;
     }
-    size_t cut_at = cnt - keep; /* corpus = ps[0, cut_at) */
+    size_t cut_at = cnt - keep;
 
-    /* (b) Corpus cap: keep_recent says "how much detail to keep", not "how much this
-     * call compresses". The tail budget only guarantees 20k kept; the rest can be a
-     * whole history -- pushing >10:1 onto the summarizer, which must truncate (and a
-     * truncated result is discarded => the fold never lands => retry unchanged; see the
-     * header). Here the cut moves back until the corpus fits
-     * EDC_FOLD_MAX_CORPUS_TOKENS; if it cannot (the first message alone exceeds the
-     * cap) keep one and let the failure cap above catch it -- never move the cut to 0,
-     * which is a "due but yields nothing" spin. */
     const int64_t corpus_cap = edc_group_fold_corpus_cap(group);
     int64_t corpus = 0;
     for (size_t i = 0; i < cut_at; i++)
@@ -595,10 +425,6 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
         corpus -= ps[cut_at].tokens;
     }
 
-    /* Cut validity: the first kept message must not be a tool result -- its
-     * assistant(tool_calls) was folded into memory, and an orphan tool message fails the
-     * whole request. Move back to that assistant (its tool result then stays too), i.e.
-     * "rather fold one fewer". */
     while (cut_at > 0 && cut_at < cnt && piece_is_tool_result(&ps[cut_at]))
         cut_at--;
 
@@ -609,10 +435,6 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
         return NULL;
     }
 
-    /* The cut = the first kept message: its member + its turn + its index in the turn.
-     * Keeping none (keep == 0, possible only when the whole group has one unfolded
-     * message) cuts AFTER the last one, i.e. "fold all" (landing pushes the last turn's
-     * prefix to its length). */
     const struct fold_piece *cut_piece = &ps[cut_at < cnt ? cut_at : cnt - 1];
     uint32_t cut_prefix =
         (cut_at < cnt) ? (uint32_t)cut_piece->msg_index : (uint32_t)cut_piece->msg_index + 1;
@@ -627,8 +449,6 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
              edc_id_str(group->group_id), cut_at, cnt, corpus, corpus_cap, EDC_FOLD_KEEP_RECENT_TOKENS,
              edc_id_str(cut_piece->task->task_id), cut_piece->turn_index, cut_prefix);
 
-    /* The previous summary is DB-only: read it once here. Using memory_tokens as the
-     * cheap "is there a summary" test avoids a DB read when no fold ever landed. */
     sds prev_memory = (group->memory_tokens > 0 && group->session)
                           ? edc_state_store_group_memory_load(group->session->session_id, group->group_id,
                                                               NULL, NULL, NULL)
@@ -644,8 +464,6 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
         if (tk != cur)
         {
             cur = tk;
-            /* The corpus walk is the single pass that knows exactly which members
-             * this round covers; collect them here for the task description. */
             if (out_scope)
             {
                 int64_t *grown = realloc(out_scope->task_ids, (out_scope->count + 1) * sizeof(*grown));
@@ -662,20 +480,17 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
             collect_message_files(m, *out_files);
         if (cJSON_GetStringValue(cJSON_GetObjectItem(m, "role")))
         {
-            /* One line, with the message's wall-clock time and (for a tool call) its
-             * name + arguments -- see edc_turn_render_message. */
             sds line = edc_turn_render_message(m);
             prompt = sdscatprintf(prompt, "%s\n", line);
             sdsfree(line);
         }
     }
 
-    /* Only members ENTIRELY in the corpus carry output (a half-folded member keeps its tail as detail). */
     for (size_t i = 0; i < n; i++)
     {
         struct edc_task *tk = members[i];
         if (tk == cut_piece->task)
-            continue; /* the cut's member: half-folded, no output */
+            continue;
         bool in_corpus = false;
         for (size_t j = 0; j < cut_at && !in_corpus; j++)
             if (ps[j].task == tk)
@@ -693,14 +508,11 @@ static sds fold_build_prompt(struct edc_task_group *group, const char *focus, st
     }
     if (prev_memory)
         sdsfree(prev_memory);
-    /* The corpus ends on an unfinished turn: the cut falls inside a turn (later
-     * messages stay as detail), or the last corpus piece was already a running active
-     * turn (content not finished generating). */
     bool split_turn = false;
     if (cut_at < cnt && cut_prefix > 0)
-        split_turn = true; /* cut mid-turn */
+        split_turn = true;
     if (cut_at > 0 && ps[cut_at - 1].turn_index == EDC_FOLD_CUT_ACTIVE_TURN)
-        split_turn = true; /* the corpus tail is an in-flight turn */
+        split_turn = true;
     if (split_turn)
         log_info("L1 fold: group %s split turn at the cut (turn context section)", edc_id_str(group->group_id));
 
@@ -736,12 +548,6 @@ int64_t edc_group_fold_corpus_cap(const struct edc_task_group *group)
     return cap;
 }
 
-/* One more consecutive failure: halve the NEXT round's corpus. The old behaviour
- * rebuilt a byte-identical ~131k-token prompt after every timeout (the real DB's
- * group 130 did it 33 times). A smaller corpus is more likely to finish inside
- * the 300s non-streaming deadline, so the watermark can actually advance; the
- * remaining messages are left for later rounds. The floor keeps the round useful
- * (at least one message still fits, so the cut never collapses to 0). */
 void edc_group_fold_shrink_corpus(struct edc_task_group *group)
 {
     if (!group)
@@ -764,14 +570,9 @@ void edc_fold_scope_free(struct edc_fold_scope *scope)
     scope->count = 0;
 }
 
-/* One line for the task list: a bare "fold group memory" cannot say WHICH of a
- * session's groups, WHICH tasks' messages, or where the round stopped. Keep it a
- * single line and bounded: the sidebar renders it next to the task id, and the
- * fold/extract corpus also reuses task->description as a section header. */
 sds edc_group_fold_scope_desc(const char *kind, int64_t session_id, int64_t group_id, const int64_t *covered,
                               size_t covered_n, int64_t cut_task, uint32_t cut_turn, uint32_t cut_prefix)
 {
-    /* At most three ids, then "+N more": a group can have hundreds of members. */
     enum
     {
         kShowMax = 3
@@ -784,8 +585,6 @@ sds edc_group_fold_scope_desc(const char *kind, int64_t session_id, int64_t grou
         out = sdscat(out, "(none)");
     for (size_t i = 0; i < shown; i++)
     {
-        /* edc_id_str uses four rotating buffers, so append one at a time -- never
-         * let a second call overwrite a pointer still waiting to be formatted. */
         if (i)
             out = sdscat(out, ",");
         out = sdscat(out, edc_id_str(covered[i]));
@@ -798,10 +597,6 @@ sds edc_group_fold_scope_desc(const char *kind, int64_t session_id, int64_t grou
     return out;
 }
 
-/* A failed fold keeps its TASK_DEP_FOLD_HOLD edges live (the group stays frozen), but
- * the failed task itself is terminal and will never produce again. A retry is a NEW
- * task, so point every surviving edge at it before the member sweep below runs: the
- * sweep then dedups by source instead of stacking a second edge on the same member. */
 static int fold_rebind_held_edges(struct edc_session *session, struct edc_task_group *group,
                                   struct edc_task *fresh)
 {
@@ -827,7 +622,6 @@ struct edc_task *edc_group_fold_start(struct edc_scheduler *sched, struct edc_se
     if (!sched || !session || !group)
         return NULL;
 
-    /* One fold per session at a time, or the second prompt reads unwritten state. */
     if (edc_scheduler_has_pending_system_task(session))
         return NULL;
 
@@ -855,21 +649,11 @@ struct edc_task *edc_group_fold_start(struct edc_scheduler *sched, struct edc_se
         edc_fold_files_free(files);
         return NULL;
     }
-    /* The files travel with the task: landing is where the memory is written, and the turns
-     * that named them are gone by then (see edc_group_fold_deliver_memory). */
     task->fold_files = files;
-    task->sink_group = group; /* output goes into this group's memory (sink = GROUP_MEMORY) */
-    /* The corpus and the cut are computed in one pass, so landing applies this cut. */
+    task->sink_group = group;
     task->fold_cut_task_id = cut.task_id;
     task->fold_cut_turn = cut.turn;
     task->fold_cut_prefix = cut.prefix;
-
-    /* No shared header any more: the fold request carries the instruction itself
-     * (see edc_group_fold_system_prompt). The old version wrote it into the system
-     * group's history[0] — which is not persisted, so after a restart the loader
-     * refilled that slot with the agent's main system prompt and the "written once"
-     * guard never corrected it: every fold call then ran with EdgeClaw's persona
-     * and MEMORY.md in front of the transcript. */
 
     log_info("L1 fold start: group %s task=%s prompt=%zu bytes, cut=task %s turn %u msg %u", edc_id_str(group->group_id),
              edc_id_str(task->task_id), sdslen(prompt), edc_id_str(task->fold_cut_task_id),
@@ -878,30 +662,17 @@ struct edc_task *edc_group_fold_start(struct edc_scheduler *sched, struct edc_se
     if (!edc_scheduler_attach_input(sched, task, prompt))
     {
         log_error("L1 fold: could not attach the fold prompt for group %s — no fold this round", edc_id_str(group->group_id));
-        /* Do not leave a half-built task; marking it failed also releases any
-         * dependents (SEQUENCE). */
         edc_task_mark_failed(task);
         sdsfree(prompt);
         edc_fold_scope_free(&scope);
         return NULL;
     }
 
-    /* Before the member sweep: a previous failed fold left TASK_DEP_FOLD_HOLD edges
-     * naming its (terminal) task. Rebind them to THIS task, so the sweep below dedups
-     * by source and the group remains frozen under one coherent barrier. */
     int rebound = fold_rebind_held_edges(session, group, task);
     if (rebound > 0)
         log_info("L1 fold: group %s retry rebound %d held task(s) from the failed round",
                  edc_id_str(group->group_id), rebound);
 
-    /* Barrier: every non-terminal member now waits for this fold (see the note at
-     * the top of the file). A READY member takes the edge and lands in AWAIT_DEPS at
-     * once; a member already in flight keeps running, and the executor parks it at its
-     * next request boundary (tool_done refuses the next LLM send while a dep is
-     * outstanding). TASK_DEP_FOLD_HOLD, not BARRIER: a failed fold does NOT release the
-     * group (that would let new history grow the corpus we are trying to shrink). The
-     * retry rebinds these edges to its own task; only a successful landing releases
-     * them. */
     struct edc_task *m;
     LL_FOREACH2(group->members, m, group_next)
     {
@@ -910,15 +681,9 @@ struct edc_task *edc_group_fold_start(struct edc_scheduler *sched, struct edc_se
         edc_task_add_dependency(m, task, TASK_DEP_FOLD_HOLD);
     }
 
-    /* L2 and the fold are built TOGETHER: the whole chain is visible at once
-     *     members --SEQUENCE--> L2 --JOIN--> L1
-     * L1 runs first; only after it lands is L2 driven (the JOIN edge plus injecting its
-     * output as material); members wait for both. L1 failing/cancelling => L2 fails/
-     * cancels automatically (JOIN cascade) => members are released -- no extra logic. */
     edc_session_memory_start(sched, session, group, task, &scope);
     edc_fold_scope_free(&scope);
 
-    /* The prompt is dispatched by the message-end scan, like any task. */
     log_info("L1 fold: prompt attached to system task %s (it will be dispatched by the scheduler)",
              edc_id_str(task->task_id));
 
@@ -926,9 +691,6 @@ struct edc_task *edc_group_fold_start(struct edc_scheduler *sched, struct edc_se
     return task;
 }
 
-/* Landing half of the fold: write the memory into task->sink_group, mark the
- * selected members folded, advance the watermark. On failure nothing changes and
- * the next round retries. */
 static void fold_turn_whole(struct edc_turn *turn, size_t *turns, size_t *msgs)
 {
     size_t len = (size_t)turn->msg_count;
@@ -938,13 +700,10 @@ static void fold_turn_whole(struct edc_turn *turn, size_t *turns, size_t *msgs)
     *msgs += len - cur;
     (*turns)++;
     turn->folded_prefix = (int)len;
-    /* Folded messages are in the group memory, so the chained curation puts them in
-     * L2: the extraction watermark must not lag behind the fold watermark. */
     if (turn->memo_prefix < turn->folded_prefix)
         turn->memo_prefix = turn->folded_prefix;
 }
 
-/* Fold only the first |prefix| messages (the prefix only grows, never regresses). */
 static void fold_turn_prefix(struct edc_turn *turn, uint32_t prefix, size_t *turns, size_t *msgs)
 {
     size_t len = (size_t)turn->msg_count;
@@ -958,11 +717,6 @@ static void fold_turn_prefix(struct edc_turn *turn, uint32_t prefix, size_t *tur
         turn->memo_prefix = turn->folded_prefix;
 }
 
-/* The newest wall-clock among the messages the group memory now covers: for every
- * member's committed turns (and a live member's active turn), the leading
- * [0, folded_prefix) messages. This is the "up to when does the memory know" bound a
- * curator uses to judge whether new material is newer or older than the memory. Keeps
- * the previous value when nothing parseable is found (e.g. messages added without ts). */
 static uint64_t group_memory_covers_to(struct edc_task_group *group)
 {
     uint64_t best = group->memory_covers_to;
@@ -995,8 +749,6 @@ static uint64_t group_memory_covers_to(struct edc_task_group *group)
     return best;
 }
 
-/* Persist the summary body to the DB and refresh the resident token estimate. The text
- * itself is never kept on the group struct; only this number is. */
 static void fold_save_memory_body(struct edc_task_group *group, sds body)
 {
     if (!group)
@@ -1008,6 +760,9 @@ static void fold_save_memory_body(struct edc_task_group *group, sds body)
                                           group->memory_covers_to);
 }
 
+/* Landing: the only place the memory, the watermark and the folded prefix advance together. A
+ * truncated summary is refused here, so half a summary never replaces a whole one -- the old memory
+ * survives and the task fails. */
 bool edc_group_fold_deliver_memory(struct edc_task *task, const char *content)
 {
     struct edc_task_group *group = task ? task->sink_group : NULL;
@@ -1016,14 +771,10 @@ bool edc_group_fold_deliver_memory(struct edc_task *task, const char *content)
         log_error("L1 fold: task %s produced no memory (target=%s, content=%s) — group memory unchanged",
                   edc_id_str(task ? task->task_id : 0), group ? "yes" : "none",
                   (content && *content) ? "non-empty" : "empty");
-        /* (c) No memory written = not landed; still counts as one failure. */
         edc_group_fold_note_failure(group);
         return false;
     }
 
-    /* The lists are data on the group; `group->memory` is the summary body ONLY. The two
-     * blocks are rendered from the data at request time (edc_context.c), so a summary that
-     * echoes the old blocks cannot pollute the accumulated list -- `body` strips them. */
     if (task->fold_files)
     {
         if (!group->fold_files)
@@ -1032,41 +783,24 @@ bool edc_group_fold_deliver_memory(struct edc_task *task, const char *content)
         edc_fold_files_free(task->fold_files);
         task->fold_files = NULL;
     }
-    /* The summary body goes ONLY to the DB (groups.memory); it is not resident. Keep it
-     * in a local until the cut is applied and memory_covers_to is final (below), then
-     * save once. The `<read-files>`/`<modified-files>` blocks are rendered from
-     * fold_files on every request, so a summary echoing them cannot corrupt the lists. */
     sds body = edc_fold_files_body(content);
-    /* Wall-clock about the memory: first write + last write. The covered-to bound is
-     * refreshed only where the cut really advanced (below), so a landing that wrote the
-     * memory without folding anything does not claim new coverage. */
     uint64_t now = (uint64_t)edc_datetime_now();
     if (group->memory_created_at == 0)
         group->memory_created_at = now;
     group->memory_updated_at = now;
 
-    /* Apply the cut: members BEFORE it in content order fold whole (including an
-     * in-flight member entirely in the corpus -- its active turn folds whole too and the
-     * request side slices by prefix); the cut's member folds up to its
-     * fold_cut_prefix; nothing after. An empty cut = an in-flight fold task written by an
-     * older binary (no cut info) -- the memory was written but the prefix cannot be
-     * applied; count one failure (no fallback/retry). */
     if (!task->fold_cut_task_id)
     {
         log_error("L1 fold: task %s carries no cut (older format) — group %s memory updated but no prefix applied",
                   edc_id_str(task->task_id), edc_id_str(group->group_id));
         edc_task_group_rebuild_history(group);
         group->fold_epoch++;
-        edc_group_fold_note_failure(group); /* (c) no prefix applied = nothing really folded */
+        edc_group_fold_note_failure(group);
         fold_save_memory_body(group, body);
         sdsfree(body);
-        return true; /* memory written -- new material to L2 */
+        return true;
     }
 
-    /* Resolve the cut EXACTLY first (member + that turn); if it cannot be resolved,
-     * write the memory and fold nothing. Rather a wasted round (content stays in history,
-     * at worst duplicating the memory) than folding messages the memory does not cover --
-     * that is silent data loss. */
     size_t n = 0;
     struct edc_task **members = edc_task_group_content_order(group, &n);
     struct edc_task *cut_member = NULL;
@@ -1095,17 +829,12 @@ bool edc_group_fold_deliver_memory(struct edc_task *task, const char *content)
         free(members);
         edc_task_group_rebuild_history(group);
         group->fold_epoch++;
-        edc_group_fold_note_failure(group); /* (c) wasted round: nothing folded */
+        edc_group_fold_note_failure(group);
         fold_save_memory_body(group, body);
         sdsfree(body);
-        return true; /* memory written -- L2 should still digest it (else this material never reaches the session) */
+        return true;
     }
 
-    /* Apply the cut: content BEFORE it folds whole -- committed turns are always safe
-     * (they do not change after commit); an in-flight turn folds whole only under the
-     * same condition it entered the corpus (the corpus takes only ALIVE members' active
-     * turns; the same condition here, else content never summarized would be folded);
-     * the cut's turn folds its prefix only; nothing after. */
     size_t folded_turns = 0, folded_msgs = 0;
     for (size_t i = 0; i < n; i++)
     {
@@ -1126,28 +855,17 @@ bool edc_group_fold_deliver_memory(struct edc_task *task, const char *content)
             fold_turn_whole(t->active_turn, &folded_turns, &folded_msgs);
         if (!stop_after && cut_turn && cut_turn == t->active_turn)
         {
-            /* The cut is on the active turn (uncommitted, not in turns): the loop above
-             * already folded all turns before it. */
             fold_turn_prefix(cut_turn, task->fold_cut_prefix, &folded_turns, &folded_msgs);
         }
         if (t == cut_member)
             break;
     }
     free(members);
-    /* The history says what will be sent: drop what the memory now covers. */
     edc_task_group_rebuild_history(group);
-    /* The prefix these members' requests counted is gone: every anchor older than
-     * this is stale from here on (see the fold_epoch field). */
     group->fold_epoch++;
-    /* The memory now covers up to the newest message it folded. */
     group->memory_covers_to = group_memory_covers_to(group);
-    fold_save_memory_body(group, body); /* persist body + covers_to now final */
+    fold_save_memory_body(group, body);
     sdsfree(body);
-    /* (c) Successful landing => clear the consecutive-failure count AND release the
-     * fold barrier. Until this point the group is frozen: no new history could grow
-     * the corpus, and a failed round left the FOLD_HOLD edges live for the retry to
-     * rebind. A landing that wrote memory but could not apply the cut (the two early
-     * returns above) does NOT release -- that is still a failed round. */
     edc_group_fold_note_progress(group);
     edc_group_fold_release_holds(task);
     log_info("L1 fold done: group %s folded %zu turns (%zu msgs), cut at task %s turn %u msg %u", edc_id_str(group->group_id),
