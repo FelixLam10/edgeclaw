@@ -141,6 +141,8 @@ class ScrollView : public ::ftxui::ComponentBase, public ui::IScrollable
     // The content's scroll-anchoring hook, when it provides one (borrowed: the
     // content outlives this view in every use).
     ui::IScrollAnchor *anchor_ = nullptr;
+    // Content that can load more rows above its head (borrowed, like anchor_).
+    ui::IScrollTopReached *top_reached_ = nullptr;
     ::ftxui::Box box_;
 };
 

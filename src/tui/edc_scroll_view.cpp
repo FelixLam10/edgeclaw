@@ -160,11 +160,19 @@ ScrollView::ScrollView(::ftxui::Component content, ScrollOptions options, ::ftxu
     // re-measures rows lazily) anchors the scroll position; a plain content (the
     // sidebar's renderers) does not.
     anchor_ = dynamic_cast<ui::IScrollAnchor *>(content_.get());
+    top_reached_ = dynamic_cast<ui::IScrollTopReached *>(content_.get());
 }
 
 bool ScrollView::Scroll(int delta)
 {
-    return state_->ScrollBy(delta);
+    const bool moved = state_->ScrollBy(delta);
+    /* An upward scroll that cannot move (already at the top) is the reader
+     * asking for older history. Call the content once per such gesture -- not
+     * from Render(), where a page load would change geometry and re-fire forever.
+     * Downward / successful scrolls never trigger it. */
+    if (!moved && delta < 0 && top_reached_)
+        top_reached_->OnScrollPastTop();
+    return moved;
 }
 
 bool ScrollView::ScrollToTop()

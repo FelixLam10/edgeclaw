@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/screen_interactive.hpp>
 #include <functional>
@@ -304,6 +305,17 @@ class TUIWindow : public ::ftxui::ComponentBase, public control::IChannelHost, p
     std::unique_ptr<control::ChannelDispatcher> dispatcher_;
     // Terminal geometry port: the footer trims its fields against this width.
     std::shared_ptr<const port::ITerminalInfo> terminal_;
+    /* Cursor of the older-page request currently in flight (-1 = none). A
+     * wheel gesture arrives as a burst of WheelUp events while the reader sits
+     * at the top (offset stays 0 as pages load); without this guard each event
+     * would pull another page, auto-loading the whole log on one flick. Cleared
+     * when the page reply is applied (or the session changes). */
+    int64_t older_page_in_flight_ = -1;
+    /* Minimum gap between older-page requests. A single wheel flick emits a
+     * burst of WheelUp events over a few tens of ms; the in-flight guard alone
+     * is not enough because a fast reply can clear it mid-burst. */
+    std::chrono::steady_clock::time_point last_older_page_req_{};
+
     // True once bracketed paste was enabled, so the destructor only emits the
     // "disable" sequence when the matching "enable" ran.
     bool bracketed_paste_on_ = false;

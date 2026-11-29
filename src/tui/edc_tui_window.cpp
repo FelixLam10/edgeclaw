@@ -324,7 +324,20 @@ TUIWindow::TUIWindow(int sandbox_override, std::shared_ptr<const port::ITerminal
     chat_widget_->SetReachedTopCallback([this]() {
         if (!app_ || !app_->Ready() || !chat_model_ || !chat_model_->has_more())
             return;
-        app_->RequestChatBubblePage(chat_model_->session_id(), chat_model_->oldest_seq(), 200);
+        /* A wheel flick is a burst of WheelUp events with offset pinned at 0.
+         * Only one page may be in flight; the rest of the burst is ignored. */
+        if (older_page_in_flight_ >= 0)
+            return;
+        /* Rate-limit across a whole gesture: a fast reply could otherwise clear
+         * the in-flight guard mid-burst and let later events pull more pages. */
+        const auto now = std::chrono::steady_clock::now();
+        if (last_older_page_req_.time_since_epoch().count() > 0 &&
+            now - last_older_page_req_ < std::chrono::milliseconds(200))
+            return;
+        last_older_page_req_ = now;
+        const int64_t cursor = chat_model_->oldest_seq();
+        older_page_in_flight_ = cursor;
+        app_->RequestChatBubblePage(chat_model_->session_id(), cursor, 200);
     });
 
     app_ = std::make_unique<port::AppFacade>(sandbox_override, this, dispatcher_.get());
@@ -690,6 +703,15 @@ bool TUIWindow::RequestPayloadForDraft()
 
 void TUIWindow::ApplyChatBubblePage(const std::string &session_id, const std::string &payload)
 {
+    /* Whatever this reply turns out to be, it ends the in-flight older-page
+     * request so the next scroll burst may ask again. RAII keeps every early
+     * return correct. */
+    struct GuardClear
+    {
+        int64_t &slot;
+        ~GuardClear() { slot = -1; }
+    } guard{older_page_in_flight_};
+
     if (!chat_model_ || session_id != session_model_->displayed_id())
         return;
 
@@ -848,6 +870,10 @@ LiveOutputRoute RouteLiveOutput(const std::string &session_id, bool from_active_
 
 void TUIWindow::LoadChatTranscript(const char *session_id)
 {
+    /* Any older-page request from the previous session is now irrelevant: a
+     * late reply would be dropped by the displayed-id check anyway. Clear the
+     * in-flight guard so the new session can page immediately. */
+    older_page_in_flight_ = -1;
     chat_widget_->Clear();
     /* The cached workdir belongs to the session being replaced: SessionModel::Reset
      * drops it rather than show a value we already know is wrong. The next snapshot

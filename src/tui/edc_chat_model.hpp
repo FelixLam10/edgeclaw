@@ -18,6 +18,7 @@
 #include "edc_chat_window.hpp"
 #include "edc_message.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
@@ -37,6 +38,10 @@ class ChatModel
     struct Change
     {
         std::shared_ptr<Message> appended;               // one visible bubble appended (view appends it)
+        /* Non-zero when this rebuild prepended a page of older history above the
+         * head. The view uses it to keep the reader's viewport anchored to the
+         * same message instead of jumping to the new page's top. */
+        size_t prepended_count = 0;
     };
     using Listener = std::function<void(const Change &)>;
 

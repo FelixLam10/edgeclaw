@@ -146,16 +146,6 @@ class MessageListNode : public ::ftxui::Node
         if (any)
         {
             list_.visible_first_ = first;
-            /* Ask for an older page exactly once per "arrival at the top". */
-            if (first == 0 && !list_.reached_top_fired_ && list_.reached_top_cb_)
-            {
-                list_.reached_top_fired_ = true;
-                list_.reached_top_cb_();
-            }
-            else if (first > 0)
-            {
-                list_.reached_top_fired_ = false;
-            }
             list_.visible_last_ = last;
             list_.visible_known_ = true;
             // ...and it is the anchor the scroll offset is tied to: item |first| sits
@@ -210,7 +200,15 @@ class MessageListNode : public ::ftxui::Node
 void MessageList::SetReachedTopCallback(std::function<void()> cb)
 {
     reached_top_cb_ = std::move(cb);
-    reached_top_fired_ = false;
+}
+
+void MessageList::OnScrollPastTop()
+{
+    // One call per deliberate upward scroll at the top (ScrollView invokes this
+    // from Scroll(), not from Render()). No latch: the caller guards with
+    // has_more() and drops replies for a session/cursor it has moved past.
+    if (reached_top_cb_)
+        reached_top_cb_();
 }
 
 void MessageList::AddMessage(std::shared_ptr<Message> message)
@@ -269,6 +267,31 @@ void MessageList::PrependMessages(std::vector<std::shared_ptr<Message>> messages
     Rebuild();
 }
 
+void MessageList::ShiftAnchorForPrepend(size_t count)
+{
+    if (count == 0 || count >= items_.size())
+        return;
+    /* The list was just rebuilt with |count| new rows at the head. Row |count|
+     * is the first surviving old row -- anchor the reader there. Its prefix is
+     * still the pre-measurement value (new rows have height 0 until measured);
+     * once they are measured, TakeOffsetAdjustment sees prefix_[count] grow and
+     * shifts the offset down by exactly their height, so the reader keeps
+     * looking at the same old row instead of jumping to the new page's top. */
+    anchor_index_ = count;
+    anchor_prefix_ = count < prefix_.size() ? prefix_[count] : 0;
+    anchor_known_ = true;
+    prepended_count_ += count;
+    if (visible_known_)
+    {
+        visible_first_ += count;
+        visible_last_ += count;
+    }
+    for (Hit &hit : hits_)
+        hit.index += count;
+    for (size_t &index : highlighted_)
+        index += count;
+}
+
 bool MessageList::TopIsBackfilled() const
 {
     // No window drawn yet (the log was just opened): nothing is being read, so the
@@ -297,7 +320,6 @@ void MessageList::Clear()
     anchor_known_ = false;
     catch_up_budget_ = 0;
     width_moved_this_frame_ = false;
-    reached_top_fired_ = false;
 }
 
 int MessageList::MeasureItem(size_t index, int width)
@@ -341,7 +363,11 @@ void MessageList::MeasureAt(size_t index, int width)
         stale_[index] = false;
         stale_count_--;
     }
-    heights_[index] = MeasureItem(index, width);
+    const int h = MeasureItem(index, width);
+    heights_[index] = h;
+    /* Persist on the descriptor so a later proxy rebuild (older-page prepend)
+     * can restore this height without re-rendering the bubble. */
+    items_[index]->CacheHeight(h, width);
 }
 
 void MessageList::OnFrameBegin()
@@ -478,7 +504,15 @@ bool MessageList::EnsureMeasured(int width)
     {
         if (heights_[i] == kUnmeasured)
         {
-            MeasureAt(i, width);
+            /* A windowed DB row keeps its measured height on the stable
+             * ChatBubbleRef, which survives proxy rebuilds (e.g. a prepend of
+             * an older page reindexes every proxy). Restore it instead of
+             * re-rendering the markdown -- only genuinely new rows measure. */
+            const int cached = items_[i]->CachedHeight(width);
+            if (cached > 0)
+                heights_[i] = cached;
+            else
+                MeasureAt(i, width);
             measured = true;
             if (i < keep_from)
                 items_[i]->ClearCachedTree();
@@ -525,6 +559,11 @@ void MessageList::InvalidateHeight(size_t index)
         stale_[index] = false;
         stale_count_--;
     }
+    /* The expand/collapse toggle changed this row's height. Clear the
+     * descriptor cache too, or the next frame's sweep would restore the OLD
+     * height from it instead of measuring the new shape. */
+    if (index < items_.size())
+        items_[index]->CacheHeight(-1, 0);
     heights_[index] = kUnmeasured;
     Rebuild();
 }

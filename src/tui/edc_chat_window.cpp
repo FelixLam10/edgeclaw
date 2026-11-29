@@ -365,4 +365,21 @@ void LazyBubble::SetRenderWidth(int cols)
     body_ = nullptr; /* the cached tree was wrapped for the old width */
 }
 
+int LazyBubble::CachedHeight(int width) const
+{
+    const ChatBubbleRef *ref = window_ ? window_->Ref(index_) : nullptr;
+    if (ref && ref->measured_h > 0 && ref->measured_w == (uint32_t)width)
+        return ref->measured_h;
+    return -1;
+}
+
+void LazyBubble::CacheHeight(int height, int width)
+{
+    if (ChatBubbleRef *ref = window_ ? window_->Ref(index_) : nullptr)
+    {
+        ref->measured_h = (int16_t)height;
+        ref->measured_w = (uint32_t)width;
+    }
+}
+
 } // namespace edc

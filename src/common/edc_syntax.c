@@ -116,6 +116,30 @@ static const syntax_lang LANGS[] = {
 
 static const size_t NLANGS = sizeof(LANGS) / sizeof(LANGS[0]);
 
+/* Compiling a highlight query with ts_query_new() is expensive (~30ms each for
+ * the larger grammars) but depends only on the immutable (grammar, query-text)
+ * pair -- both static here. Cache one compiled TSQuery per language, built on
+ * first use. A TSQuery is immutable after construction and safe to reuse across
+ * query cursors, so a single shared instance per language is enough. All
+ * callers are on the UI/render thread (markdown.cpp), so no locking is needed;
+ * the cache is process-lifetime like the static grammars and reclaimed at exit.
+ * sizeof is not a constant expression in C, hence the fixed-size array bound. */
+#define EDC_QUERY_CACHE_CAP (sizeof(LANGS) / sizeof(LANGS[0]))
+static TSQuery *g_query_cache[EDC_QUERY_CACHE_CAP];
+
+static TSQuery *get_query(const syntax_lang *sl)
+{
+    size_t idx = (size_t)(sl - LANGS);
+    TSQuery *q = g_query_cache[idx];
+    if (q)
+        return q;
+    TSQueryError qerr = 0;
+    uint32_t qerr_off = 0;
+    q = ts_query_new(sl->language(), sl->query, (uint32_t)sl->query_size, &qerr_off, &qerr);
+    g_query_cache[idx] = q; /* may stay NULL on error: retry next time is harmless */
+    return q;
+}
+
 static const syntax_lang *find_lang(const char *lang)
 {
     /* Aliases/extension names are resolved by the shared mapping so the
@@ -393,27 +417,21 @@ int edc_syntax_highlight(const char *code, size_t len, const char *lang,
 
     memset(out, 0, sizeof(*out));
 
-    TSQueryError qerr = 0;
-    uint32_t qerr_off = 0;
-    TSQuery *query = ts_query_new(sl->language(), sl->query,
-                                  (uint32_t)sl->query_size, &qerr_off, &qerr);
+    TSQuery *query = get_query(sl); /* cached: ts_query_new was the hot path */
     if (!query)
         return -1;
 
     TSParser *parser = ts_parser_new();
     if (!parser) {
-        ts_query_delete(query);
         return -1;
     }
     if (!ts_parser_set_language(parser, sl->language())) {
         ts_parser_delete(parser);
-        ts_query_delete(query);
         return -1;
     }
     TSTree *tree = ts_parser_parse_string(parser, NULL, code, (uint32_t)len);
     if (!tree) {
         ts_parser_delete(parser);
-        ts_query_delete(query);
         return -1;
     }
 
@@ -445,7 +463,7 @@ int edc_syntax_highlight(const char *code, size_t len, const char *lang,
     ts_query_cursor_delete(cursor);
     ts_tree_delete(tree);
     ts_parser_delete(parser);
-    ts_query_delete(query);
+    /* query is cached and shared -- do NOT delete it here. */
     return 0;
 
 fail:
@@ -453,7 +471,6 @@ fail:
     ts_query_cursor_delete(cursor);
     ts_tree_delete(tree);
     ts_parser_delete(parser);
-    ts_query_delete(query);
     return -1;
 }
 

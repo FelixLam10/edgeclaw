@@ -168,8 +168,15 @@ bool ChatModel::ApplyOlderPage(const std::string &session_id, const std::string 
 
     oldest_seq_ = (*refs_holder_)[0].seq;
     has_more_ = reply.has_more;
+    const size_t visible_before = visible_.size();
     Rebuild();
-    Notify(Change{});
+    /* How many visible rows the prepend added at the head. Under no filter this
+     * is just the new page's row count; with a filter it is however many of the
+     * new rows passed it. The view anchors the reader past exactly these rows. */
+    const size_t prepended_visible = visible_.size() > visible_before ? visible_.size() - visible_before : 0;
+    Change change;
+    change.prepended_count = prepended_visible;
+    Notify(change);
     return true;
 }
 
