@@ -32,7 +32,7 @@ class MessageListNode;
 //
 // The window comes from the stencil the enclosing ScrollView narrows to the
 // viewport, so the list never knows the scroll offset and cannot disagree with it.
-class MessageList : public ::ftxui::ComponentBase, public ui::IScrollAnchor
+class MessageList : public ::ftxui::ComponentBase, public ui::IScrollAnchor, public ui::IScrollTopReached
 {
   public:
     MessageList() = default;
@@ -45,11 +45,22 @@ class MessageList : public ::ftxui::ComponentBase, public ui::IScrollAnchor
      * log. The chat widget uses it to ask the actor for an older page. */
     void SetReachedTopCallback(std::function<void()> cb);
 
+    // ui::IScrollTopReached: the reader scrolled up while already at the top.
+    void OnScrollPastTop() override;
+
     // Insert |messages| (file order: oldest first) above the current head. Used by
     // the startup backfill to fill the older history in without blocking: the
     // already-measured rows only shift down, and the scroll anchor moves the offset
     // by the same amount, so a reader parked at the tail (or scrolled up) stays put.
     void PrependMessages(std::vector<std::shared_ptr<Message>> messages);
+
+    /* The whole list was rebuilt with |count| new rows inserted above the head
+     * (an older-page prepend). Re-arm the scroll anchor on the first surviving
+     * old row so the reader keeps looking at the same message: the next layout
+     * measures the new rows above it and TakeOffsetAdjustment shifts the offset
+     * down by exactly their height. Without this the viewport jumps to the new
+     * page's top. */
+    void ShiftAnchorForPrepend(size_t count);
 
     // Remove every message (the log was re-pointed at another session), and their
     // cached heights.
@@ -160,7 +171,6 @@ class MessageList : public ::ftxui::ComponentBase, public ui::IScrollAnchor
     std::vector<size_t> highlighted_;
 
     std::function<void()> reached_top_cb_;
-    bool reached_top_fired_ = false;
 
     // Lay one item out at |width|, returning its own body height; the blank row
     // between messages is a stride added in Rebuild.

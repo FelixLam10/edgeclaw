@@ -161,7 +161,7 @@ void TestRouting()
 
 void TestHistoryViewGate()
 {
-    std::cout << "只看历史模式的门\n";
+    std::cout << "历史视图期间实时消息照常进 live model（m376）\n";
     edc::model::ChatModel chat;
     edc::model::SessionModel session;
     FakeHost host(session);
@@ -169,11 +169,14 @@ void TestHistoryViewGate()
     session.Reset("s");
     host.in_history = true;
 
+    /* m376: 历史是独立的只读视图, dispatcher 不再按 InHistoryView 丢弃消息。
+     * 历史视图期间到达的实时产出仍然 PresentChat → 进 live model, 这样 Esc
+     * 切回时它就在。FakeHost 的 in_history 只是记录状态, 不是路由门。 */
     d.OnChatMessage(Chat(edc::port::ChatKind::Reply, "s", true));
-    Check(host.presented.empty(), "只看模式: 实时产出不上屏");
-    // 命令回复没有 session 标签 (发送方不是 task) → 路由为 Shown, 在只看模式也上屏。
+    Check(host.presented.size() == 1 && host.presented.back() == "reply",
+          "历史期间: 实时产出照常上屏 (进 live model)");
     d.OnChatMessage(Chat(edc::port::ChatKind::System, "", false));
-    Check(host.presented.size() == 1 && host.presented.back() == "sys", "只看模式: 命令回复 (sys) 例外上屏");
+    Check(host.presented.size() == 2 && host.presented.back() == "sys", "历史期间: 命令回复也照常上屏");
 }
 
 void TestSnapshot()

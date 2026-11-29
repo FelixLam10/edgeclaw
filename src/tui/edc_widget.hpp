@@ -117,4 +117,17 @@ class IScrollAnchor
     virtual int TakeOffsetAdjustment() = 0;
 };
 
+// Implemented by a scroll content that can load more items above its head.
+// ScrollView calls this when the reader scrolls up while already at the top,
+// i.e. one call per deliberate "past the top" scroll gesture -- NOT once per
+// rendered frame. That distinction is what stops a single scroll from
+// auto-loading the entire history: loading a page changes the geometry, which
+// would re-trigger a render-driven check indefinitely.
+class IScrollTopReached
+{
+  public:
+    virtual ~IScrollTopReached() = default;
+    virtual void OnScrollPastTop() = 0;
+};
+
 } // namespace edc::ui

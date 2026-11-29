@@ -168,8 +168,15 @@ bool ChatModel::ApplyOlderPage(const std::string &session_id, const std::string 
 
     oldest_seq_ = (*refs_holder_)[0].seq;
     has_more_ = reply.has_more;
+    const size_t visible_before = visible_.size();
     Rebuild();
-    Notify(Change{});
+    /* How many visible rows the prepend added at the head. Under no filter this
+     * is just the new page's row count; with a filter it is however many of the
+     * new rows passed it. The view anchors the reader past exactly these rows. */
+    const size_t prepended_visible = visible_.size() > visible_before ? visible_.size() - visible_before : 0;
+    Change change;
+    change.prepended_count = prepended_visible;
+    Notify(change);
     return true;
 }
 
@@ -178,40 +185,6 @@ int64_t ChatModel::oldest_seq() const
     return oldest_seq_;
 }
 
-
-ChatModel::Snapshot ChatModel::TakeSnapshot()
-{
-    Snapshot snap;
-    snap.refs = std::move(refs_holder_);
-    snap.window = std::move(window_);
-    snap.all = std::move(all_);
-    snap.visible = std::move(visible_);
-    snap.session_id = std::move(session_id_);
-    snap.oldest_seq = oldest_seq_;
-    snap.has_more = has_more_;
-    /* Leave this model empty but usable: RenderTaskHistory will AddMessage()
-     * into it, and AddMessage() creates a fresh MessageWindow when window_ is
-     * null. The saved window keeps owning the saved refs (raw pointer stays
-     * valid because the vector object itself does not move). */
-    input_shown_.clear();
-    filter_label_.clear();
-    oldest_seq_ = 0;
-    has_more_ = false;
-    return snap;
-}
-
-void ChatModel::RestoreSnapshot(Snapshot snap)
-{
-    refs_holder_ = std::move(snap.refs);
-    window_ = std::move(snap.window);
-    all_ = std::move(snap.all);
-    visible_ = std::move(snap.visible);
-    session_id_ = std::move(snap.session_id);
-    oldest_seq_ = snap.oldest_seq;
-    has_more_ = snap.has_more;
-    Rebuild();
-    Notify(Change{});
-}
 
 void ChatModel::SetWindow(size_t first, size_t last, size_t prefetch)
 {

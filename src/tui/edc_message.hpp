@@ -57,6 +57,18 @@ class Message : public ::ftxui::ComponentBase
         return kEmpty;
     }
 
+    /* Descriptor-backed bubbles (windowed DB rows) keep their measured height
+     * on a stable ChatBubbleRef that outlives the proxy objects. A full list
+     * rebuild can restore heights from there instead of re-measuring every row.
+     * In-memory bubbles have no such descriptor: default = no cached height. */
+    virtual int CachedHeight(int /*width*/) const
+    {
+        return -1;
+    }
+    virtual void CacheHeight(int /*height*/, int /*width*/)
+    {
+    }
+
     /* Read-only probe for the windowing regression test: does this object
      * still pin a cached ftxui element tree? LiveCount() cannot see this. */
     bool HasCachedTree() const

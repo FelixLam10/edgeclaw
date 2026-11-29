@@ -18,6 +18,7 @@
 #include "edc_chat_window.hpp"
 #include "edc_message.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
@@ -37,6 +38,10 @@ class ChatModel
     struct Change
     {
         std::shared_ptr<Message> appended;               // one visible bubble appended (view appends it)
+        /* Non-zero when this rebuild prepended a page of older history above the
+         * head. The view uses it to keep the reader's viewport anchored to the
+         * same message instead of jumping to the new page's top. */
+        size_t prepended_count = 0;
     };
     using Listener = std::function<void(const Change &)>;
 
@@ -57,24 +62,6 @@ class ChatModel
     /* Prepend an older page (scrolling to the top). Returns false when the
      * payload belongs to another session or there is nothing more to add. */
     bool ApplyOlderPage(const std::string &session_id, const std::string &payload);
-
-    /* A whole-model snapshot, used while the history view temporarily replaces
-     * the chat pane. The history view used to be undone by replaying the
-     * transcript file; with the DB as the authority that replay would drop the
-     * live bubbles that arrived before the view was opened, so the caller now
-     * saves/restores the model itself. */
-    struct Snapshot
-    {
-        std::unique_ptr<std::vector<ChatBubbleRef>> refs;
-        std::unique_ptr<MessageWindow> window;
-        std::vector<std::shared_ptr<Message>> all;
-        std::vector<std::shared_ptr<Message>> visible;
-        std::string session_id;
-        int64_t oldest_seq = 0;
-        bool has_more = false;
-    };
-    Snapshot TakeSnapshot();
-    void RestoreSnapshot(Snapshot snap);
 
     /* The seq of the oldest loaded row, and whether an older page exists. */
     int64_t oldest_seq() const;

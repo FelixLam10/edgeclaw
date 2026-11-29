@@ -572,11 +572,33 @@ void TestTaskHistoryPayloadBecomesBubbles(edc::TUIWindow &win)
     Check(win.OnEvent(::ftxui::Event::Escape), "Esc 被吃掉");
     frame = FrameOf(win);
     Check(!Has(frame, "HIST_REPLY_MARKER"), "Esc 之后历史内容消失");
+    /* BUG m376: history 期间到达的实时消息, Esc 之后必须仍在聊天区。
+     * 旧实现把这条消息在 dispatcher 丢弃 (或混进 history model 后被快照覆盖),
+     * Esc 只恢复进入前的快照 → 它永远不出现。这条断言在修复前必红。 */
+    Check(Has(frame, "LIVE_WHILE_HISTORY_MARKER"), "Esc 之后 history 期间到达的实时消息仍在聊天区");
     /* "回到实时流"的可观测判据 = 实时产出又能上屏 (转录重放发生在 harness 里看不到文件那一侧)。 */
     Feed(win, MakeMsg(HARNESS_MSG_RESP, "LIVE_AFTER_ESC_MARKER", "", ""));
     frame = FrameOf(win);
     Check(!win.InHistoryView(), "Esc 之后视图状态位落下");
     Check(Has(frame, "LIVE_AFTER_ESC_MARKER"), "Esc 之后实时产出又上屏");
+    Check(Has(frame, "LIVE_WHILE_HISTORY_MARKER"), "新实时产出没把 history 期间那条挤掉");
+
+    /* m376: 再进一次 history —— 独立的只读视图必须干净重建, 不能带上一次
+     * 的内容, 也不能把 live 消息混进来; Esc 之后 live 内容仍在。 */
+    const char *second_payload =
+        "{\"kind\":\"task\",\"id\":\"88\",\"input\":\"\",\"messages\":["
+        "{\"role\":\"assistant\",\"content\":\"HIST_SECOND_MARKER\",\"render\":\"plain\"}]}";
+    Feed(win, MakeMsg(HARNESS_MSG_TASK_HISTORY, second_payload, "", ""));
+    frame = FrameOf(win);
+    Check(Has(frame, "HIST_SECOND_MARKER"), "再进 history: 显示新的历史内容");
+    Check(!Has(frame, "HIST_REPLY_MARKER") && !Has(frame, "LIVE_WHILE_HISTORY_MARKER"),
+          "再进 history: 没有上一次的历史内容, 也没有 live 消息混进来");
+    Feed(win, MakeMsg(HARNESS_MSG_RESP, "LIVE_SECOND_HISTORY_MARKER", "", ""));
+    Check(win.OnEvent(::ftxui::Event::Escape), "第二次 Esc 被吃掉");
+    frame = FrameOf(win);
+    Check(!Has(frame, "HIST_SECOND_MARKER"), "第二次 Esc 之后历史内容消失");
+    Check(Has(frame, "LIVE_WHILE_HISTORY_MARKER") && Has(frame, "LIVE_SECOND_HISTORY_MARKER"),
+          "第二次 history 期间到达的实时消息也在");
 }
 
 // 帧里包含 |needle| 的那一行的行号（找不到返回 -1）。

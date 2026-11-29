@@ -81,6 +81,8 @@ class LazyBubble : public Message
     ::ftxui::Element OnRender() override;
     bool OnEvent(::ftxui::Event event) override;
     void SetRenderWidth(int cols) override;
+    int CachedHeight(int width) const override;
+    void CacheHeight(int height, int width) override;
 
   private:
     class MessageWindow *window_;

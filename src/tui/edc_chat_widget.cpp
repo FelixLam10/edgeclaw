@@ -54,6 +54,12 @@ void ChatWidget::OnModelChanged(const model::ChatModel::Change &change)
     list_->Clear();
     for (const std::shared_ptr<Message> &message : model_->visible())
         list_->AddMessage(message);
+    /* An older-page prepend rebuilds everything (proxies are re-indexed), but
+     * the reader's viewport must stay on the same row. Re-arm the scroll anchor
+     * past the freshly inserted head so measuring it shifts the offset, not the
+     * reader's view. */
+    if (change.prepended_count)
+        list_->ShiftAnchorForPrepend(change.prepended_count);
 }
 
 void ChatWidget::AddMessage(std::shared_ptr<Message> message)

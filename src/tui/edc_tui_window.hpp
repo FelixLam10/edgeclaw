@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/screen_interactive.hpp>
 #include <functional>
@@ -100,6 +101,8 @@ class TUIWindow : public ::ftxui::ComponentBase, public control::IChannelHost, p
     // Called by ChannelDispatcher for the view actions that live outside the
     // models; events themselves are handled by the dispatcher (the AppFacade
     // sink), so production and tests share one path.
+    /* History is a separate read-only view now (m376): the dispatcher never has to
+     * know one is up. Kept for the harness / diagnostics, no longer a routing gate. */
     bool InHistoryView() const override
     {
         return history_view_;
@@ -131,16 +134,15 @@ class TUIWindow : public ::ftxui::ComponentBase, public control::IChannelHost, p
         return app_.get();
     }
 
-    // Leave "history-only" mode and return to the live stream (replaying this
-    // conversation's transcript). Esc calls it.
+    // Leave the read-only history view and return to the live chat. Esc calls it.
+    // Live messages keep arriving in the live model while history is up, so this
+    // is just a view swap -- no snapshot/restore and no buffering (m376).
     void ExitHistoryView();
 
   private:
-    // True while the chat pane shows a pulled task history; live output then
-    // neither renders nor is written to the transcript.
+    // True while the chat pane shows the separate read-only history view. Live
+    // output keeps flowing into chat_model_/chat_widget_ the whole time.
     bool history_view_ = false;
-    /* The live chat model while the history view is showing its own bubbles. */
-    std::unique_ptr<model::ChatModel::Snapshot> chat_snapshot_;
 
     // Append the current input as a user message and clear the box. A bare
     // "/connect" opens the setup wizard instead of sending anything.
@@ -228,6 +230,10 @@ class TUIWindow : public ::ftxui::ComponentBase, public control::IChannelHost, p
     bool AcceptCompletion(bool take_selected = false);
 
     std::shared_ptr<edc::ChatWidget> chat_widget_;
+    /* The read-only task-history view (m376). It owns a SEPARATE ChatModel, so
+     * filling it never touches the live log: live messages arriving while history
+     * is up go straight into chat_widget_ and are there when Esc swaps back. */
+    std::shared_ptr<edc::ChatWidget> history_widget_;
     std::shared_ptr<edc::TaskWidget> task_widget_;
     std::shared_ptr<edc::TodoWidget> todo_widget_;
     // Multi-line input with soft wrapping; also handed to |container_| for focus.
@@ -247,6 +253,8 @@ class TUIWindow : public ::ftxui::ComponentBase, public control::IChannelHost, p
     // Routes keyboard focus between the chat log and the input (1 = input).
     // Declared before |container_| because the container borrows it.
     int focused_ = 1;
+    // Forwards chat-pane events to whichever view (live / history) is on screen.
+    ::ftxui::Component chat_router_;
     ::ftxui::Component container_;
 
     // Drag-adjustable split: the task sidebar is on the right, resized by the
@@ -297,6 +305,17 @@ class TUIWindow : public ::ftxui::ComponentBase, public control::IChannelHost, p
     std::unique_ptr<control::ChannelDispatcher> dispatcher_;
     // Terminal geometry port: the footer trims its fields against this width.
     std::shared_ptr<const port::ITerminalInfo> terminal_;
+    /* Cursor of the older-page request currently in flight (-1 = none). A
+     * wheel gesture arrives as a burst of WheelUp events while the reader sits
+     * at the top (offset stays 0 as pages load); without this guard each event
+     * would pull another page, auto-loading the whole log on one flick. Cleared
+     * when the page reply is applied (or the session changes). */
+    int64_t older_page_in_flight_ = -1;
+    /* Minimum gap between older-page requests. A single wheel flick emits a
+     * burst of WheelUp events over a few tens of ms; the in-flight guard alone
+     * is not enough because a fast reply can clear it mid-burst. */
+    std::chrono::steady_clock::time_point last_older_page_req_{};
+
     // True once bracketed paste was enabled, so the destructor only emits the
     // "disable" sequence when the matching "enable" ran.
     bool bracketed_paste_on_ = false;

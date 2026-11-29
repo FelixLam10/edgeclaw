@@ -96,6 +96,7 @@ src="${FAKE_WWW}/${name}"
 case "$url" in
     *"/releases.atom") src="${FAKE_WWW}/releases.atom" ;;
 esac
+[ -n "${FAKE_CURL_EXIT:-}" ] && exit "${FAKE_CURL_EXIT}"
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 EOF
@@ -306,6 +307,24 @@ if FAKE_OS=MINGW64_NT-10.0 FAKE_ARCH=x86_64 run_install --tag v0.0.1 --dir "$BIN
 else
     check "refused" "refused" "a tag with no asset is refused"
 fi
+
+# A LOCAL write failure (curl exit 23) must not be misreported as a missing asset.
+# This is the exact case a full/read-only TMPDIR produced: the release asset existed,
+# curl could not write the temp file, and the old message sent the user to check assets.
+out=$(FAKE_OS=MINGW64_NT-10.0 FAKE_ARCH=x86_64 FAKE_CURL_EXIT=23 \
+      run_install --tag v9.9.7 --dir "$BINDIR" 2>&1)
+case "$out" in
+    *"LOCAL filesystem"*TMPDIR*) check "disk hint" "disk hint" "a curl write error names the local filesystem/TMPDIR" ;;
+    *) check "$(printf '%s' "$out" | tail -4)" "disk hint" "a curl write error names the local filesystem/TMPDIR" ;;
+esac
+case "$out" in
+    *"no edgeclaw_amd64_windows asset"*) check "blamed asset" "no blame" "a curl write error does not blame the release asset" ;;
+    *) check "no blame" "no blame" "a curl write error does not blame the release asset" ;;
+esac
+case "$out" in
+    *"exit 23"*) check "exit code" "exit code" "a curl write error reports the exit code" ;;
+    *) check "no code" "exit code" "a curl write error reports the exit code" ;;
+esac
 
 # --------------------------------------------------------------- the checksum itself
 #
