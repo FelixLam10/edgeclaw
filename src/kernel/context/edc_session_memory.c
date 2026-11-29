@@ -1710,6 +1710,11 @@ bool edc_session_memory_extract_due(struct edc_task_group *group, const struct e
 {
     if (!group || edc_task_group_is_system(group))
         return false;
+    /* Archived (retired) groups are never auto-extracted: retirement is an explicit
+     * signal that the group's history must not spawn new background work. An extract
+     * already in flight is unaffected -- this only refuses NEW rounds. */
+    if (edc_task_group_is_archived(group))
+        return false;
     if (group->member_count == 0)
         return false;
     /* Failure cap: automatic rounds stop until the group gets new committed content. */

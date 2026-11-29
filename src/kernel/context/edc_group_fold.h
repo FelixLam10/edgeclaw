@@ -74,7 +74,9 @@ extern void edc_group_fold_shrink_corpus(struct edc_task_group *group);
  *  used to catch "window unknown" was unreachable code, and a fallback that only
  *  fires when a key is absent dies silently as soon as anything supplies a default.
  *  If a bad config still yields <= 0 here we refuse to fold automatically rather
- *  than guess; the manual `/group fold` never asks this predicate. */
+ *  than guess; the manual `/group fold` never asks this predicate. Archived (retired)
+ *  groups are also refused here -- no automatic background work on retired history --
+ *  while a manual fold still works because it bypasses this predicate. */
 extern bool edc_group_fold_due(struct edc_task_group *group, const struct edc_config *conf);
 
 /** Scan every session (so a background session folds too, not only when switched

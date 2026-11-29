@@ -25,7 +25,7 @@ binaries run without Node.js, Python, or a separate application runtime.
 
 [Quick start](#quick-start) · [Try a workflow](#try-a-workflow) ·
 [Installation options](#installation-options) · [Commands](#commands) ·
-[Limitations](docs/limitations.md) · [Contributing](CONTRIBUTING.md)
+[Colorschemes](#colorschemes) · [Limitations](docs/limitations.md) · [Contributing](CONTRIBUTING.md)
 
 ## What you get
 
@@ -349,6 +349,35 @@ and inject its output), `-g <group>`. A shell line says background with `&`, not
 Full reference: `docs/edgeclaw.md` (or `man docs/edgeclaw.1`). What it deliberately does
 *not* do, and where the rough edges are: [`docs/limitations.md`](docs/limitations.md) —
 worth reading before you file a bug.
+
+## Colorschemes
+
+EdgeClaw starts with a built-in dark and light palette and picks between them from
+your terminal's background. To make it your own, load a **Vim colorscheme**: the TUI
+reads its `highlight` / `hi` groups and repaints the interface instantly — no restart,
+no recompile.
+
+There is no install command. Just send EdgeClaw a link to a Vim colorscheme and ask
+it to install the theme:
+
+```text
+Install this colorscheme for me: https://raw.githubusercontent.com/.../gruvbox.vim
+```
+
+EdgeClaw downloads the `.vim` file, saves it under `~/.edgeclaw/colors/`, and tells you
+the name to use. Then switch to it with `/theme`:
+
+```text
+/theme list          # installed themes and the active one
+/theme use gruvbox   # apply it now (saved to config.json)
+/theme reload        # after you edit the .vim file
+/theme off           # back to the built-in palette
+```
+
+Only classic Vim `highlight` / `hi` commands are understood (`guifg`, `guibg`,
+`ctermfg`, `ctermbg`, color names, `#rrggbb`, `NONE`, `hi link`). Nothing in the file is
+executed, so themes that compute colors with Vimscript (`execute()`) or Lua
+(`nvim_set_hl`) are rejected. See the [manual](docs/edgeclaw.md#themes) for details.
 
 ---
 

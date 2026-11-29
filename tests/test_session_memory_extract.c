@@ -231,6 +231,13 @@ static void test_due_predicate(void)
     CHECK(!edc_session_memory_extract_due(group, cfg, now), "system group => not due");
     group->kind = EDC_GROUP_KIND_USER;
 
+    /* An archived (retired) group is never extracted. The user may have walked away,
+     * but retirement is an explicit signal that its history must not spawn new work. */
+    edc_task_group_set_archived(group, true);
+    CHECK(!edc_session_memory_extract_due(group, cfg, now), "archived group => not due");
+    edc_task_group_set_archived(group, false);
+    CHECK(edc_session_memory_extract_due(group, cfg, now), "restored group => due again");
+
     /* Failure cap. */
     group->memo_extract_failures = EDC_MEMO_EXTRACT_MAX_FAILURES;
     CHECK(!edc_session_memory_extract_due(group, cfg, now), "at the failure cap => not due");
@@ -814,6 +821,33 @@ static void test_extract_budget_helpers(void)
 }
 
 /* ══════════════════════════════════════════════════════════════
+ *  Test 14: the idle window is 30 minutes
+ *  ══════════════════════════════════════════════════════════════ */
+
+static void test_idle_window_is_1800s(void)
+{
+    TEST("idle window is 1800s (10 min was too frequent, kept spawning expensive rounds)");
+
+    CHECK(EDC_MEMO_EXTRACT_IDLE_SECS == 1800,
+          "extraction idle window must be 30 minutes");
+
+    struct edc_config *cfg = make_config();
+    struct edc_session *session = edc_session_new(cfg, edc_test_session_id("sess-window"), "Window");
+    struct edc_task_group *group = make_finished_user_group(session, "g1", "some work", OLD_TS, 2);
+    time_t now = time(NULL);
+
+    /* Just past the old 10-minute window but inside the new 30-minute one: not due. */
+    group->idle_since = now - 900;
+    CHECK(!edc_session_memory_extract_due(group, cfg, now), "idle 900s => not due (old window would have fired)");
+    /* Past the new window: due. */
+    group->idle_since = now - 1800;
+    CHECK(edc_session_memory_extract_due(group, cfg, now), "idle 1800s => due");
+
+    edc_session_free(session);
+    edc_config_free(cfg);
+}
+
+/* ══════════════════════════════════════════════════════════════
  *  main
  *  ══════════════════════════════════════════════════════════════ */
 
@@ -833,6 +867,7 @@ int main(void)
     test_two_stage_never_prunes_group();
     test_extract_budget_is_independent();
     test_extract_budget_helpers();
+    test_idle_window_is_1800s();
 
     log_info("  ====== %d passed, %d failed ======", test_passed, test_failed);
     return test_failed ? 1 : 0;

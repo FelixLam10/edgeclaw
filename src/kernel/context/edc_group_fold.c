@@ -251,6 +251,11 @@ bool edc_group_fold_due(struct edc_task_group *group, const struct edc_config *c
 {
     if (!group || edc_task_group_count_foldable(group) == 0)
         return false;
+    /* Archived (retired) groups are never auto-folded: retirement means their history
+     * must not spawn new background work. Manual `/group fold` calls fold_start directly
+     * and never asks this predicate, so it stays available on an archived group. */
+    if (edc_task_group_is_archived(group))
+        return false;
 
     /* A held fold (ANY failed round, volume-related or not) suspends window-based
      * automatic folding: the shrink-and-retry chain is driven explicitly after each

@@ -106,9 +106,6 @@ bool edc_colorscheme_parse(const char *text, size_t len, struct edc_colorscheme 
 /* Absolute path of the colors directory. Returns false if |buf| is too small. */
 bool edc_colorscheme_dir(const char *edc_home, char *buf, size_t cap);
 
-/* Create the colors directory (0700 where modes mean anything). */
-bool edc_colorscheme_ensure_dir(const char *edc_home);
-
 /* Call cb(name, ud) for every installed theme name, sorted, without the .vim
  * suffix. Returns the number of themes. Unknown/hidden names are skipped. */
 typedef void (*edc_cs_name_cb)(const char *name, void *ud);
@@ -122,13 +119,6 @@ bool edc_colorscheme_path(const char *edc_home, const char *name, char *buf, siz
  * and "builtin", return false without touching |out| (the caller then uses
  * the built-in palette). */
 bool edc_colorscheme_load(const char *edc_home, const char *name, struct edc_colorscheme *out);
-
-/* Copy a Vim colorscheme file into <edc_home>/colors/<name>.vim and return the
- * installed name in |out_name|. The name comes from the source file's base
- * name with any trailing `.vim` removed, sanitised to [A-Za-z0-9_-]. Rejects
- * non-regular files and oversized files. |err| receives a short reason. */
-bool edc_colorscheme_install(const char *edc_home, const char *src_path, char *out_name, size_t name_cap, char *err,
-                             size_t err_cap);
 
 #ifdef __cplusplus
 }

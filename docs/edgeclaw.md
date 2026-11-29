@@ -621,7 +621,6 @@ splits words, and nothing is expanded (no `$VAR`, globs or backticks):
 | `/sandbox rm-deny <dir\|file>` | Unmask a directory or file |
 | `/shell [on\|off]` | Turn the shell-like input syntax on or off (on by default; persisted; `/shell` alone reports the state) |
 | `/theme [list]` | List installed vim colorschemes in `~/.edgeclaw/colors/` and show the active one |
-| `/theme install <path.vim>` | Copy a vim colorscheme into `~/.edgeclaw/colors/` and make it available |
 | `/theme use <name>` | Apply an installed colorscheme immediately (no restart; persisted to `config.json`) |
 | `/theme reload` | Re-read the active colorscheme after you edit its file |
 | `/theme off` | Restore the built-in dark/light palette |
@@ -772,17 +771,18 @@ background. You can instead load a **Vim colorscheme**: the TUI reads its `highl
 groups and repaints every widget immediately — no restart, no recompile.
 
 ```
-/theme install ~/downloads/gruvbox.vim   # copy a theme into ~/.edgeclaw/colors/
 /theme list                              # see what is installed and what is active
 /theme use gruvbox                       # apply it now (saved to config.json)
 /theme reload                            # after editing the .vim file
 /theme off                               # back to the built-in palette
 ```
 
-Themes live in `~/.edgeclaw/colors/<name>.vim`; `/theme install` copies a file there
-(deriving `<name>` from the file's basename). Nothing is scanned from Vim's own
-config directories — installation is explicit. The chosen name is persisted under
-the `theme` key in `config.json` and re-applied on the next launch.
+Themes live in `~/.edgeclaw/colors/<name>.vim`. There is no install command: to add
+one, just give EdgeClaw the URL of a Vim colorscheme (for example a GitHub raw link)
+and ask it to install the theme. The agent downloads the `.vim` file, saves it under
+`~/.edgeclaw/colors/` and tells you the name to use. Nothing is scanned from Vim's
+own config directories. The chosen name is persisted under the `theme` key in
+`config.json` and re-applied on the next launch.
 
 Only the classic `highlight` / `hi` commands are understood (`guifg`, `guibg`,
 `ctermfg`, `ctermbg`, `#rrggbb`, `#rgb`, color names, `NONE`, `hi link`, and `fg`/`bg`

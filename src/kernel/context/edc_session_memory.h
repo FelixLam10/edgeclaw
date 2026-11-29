@@ -418,8 +418,9 @@ extern struct edc_task *edc_session_memory_start_manual(struct edc_scheduler *sc
  * past its `turn->memo_prefix` watermark, run ONE self-contained curation call
  * over that raw history. It is dispatched as an ordinary system task
  * (sink SESSION_MEMORY, memo_kind EXTRACT) and its only post-hoc action is
- * advancing the watermark. */
-#define EDC_MEMO_EXTRACT_IDLE_SECS 600
+ * advancing the watermark. The idle window is 30 minutes: a shorter one (10 min)
+ * kept spawning expensive rounds for groups the user had merely stepped away from. */
+#define EDC_MEMO_EXTRACT_IDLE_SECS 1800
 #define EDC_MEMO_EXTRACT_MAX_FAILURES 3
 
 /* The extraction call's system text (self-contained: this plus its turn). Distinct
@@ -440,10 +441,10 @@ extern void edc_group_extract_reset_budget(struct edc_task_group *group);
  */
 extern size_t edc_task_group_extractable_msg_count(struct edc_task_group *group);
 
-/* Is |group| due for extraction at wall-clock |now|? Conditions: a USER group, at least
- * one member, every member finished and it has been so for EDC_MEMO_EXTRACT_IDLE_SECS,
- * something extractable, a fold not due (fold has priority), no fold/curation in flight
- * for it, and its failure streak under the cap. The idle clock starts when the group
+/* Is |group| due for extraction at wall-clock |now|? Conditions: a non-archived USER
+ * group, at least one member, every member finished and it has been so for
+ * EDC_MEMO_EXTRACT_IDLE_SECS, something extractable, a fold not due (fold has priority),
+ * no fold/curation in flight for it, and its failure streak under the cap. The idle clock starts when the group
  * BECOMES idle (group->idle_since, maintained by edc_task_group_refresh_busy) -- NOT at
  * the newest message's timestamp: a long-running task that was just stopped makes the
  * group idle only now. */
