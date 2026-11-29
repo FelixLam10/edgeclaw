@@ -421,37 +421,55 @@ static void test_read_line_and_byte_budgets(void)
     harness_down(&h);
 }
 
-static void test_read_refuses_an_oversized_file(void)
+/* A file bigger than the old 8 MiB whole-file ceiling must PAGE, not be refused.
+ *
+ * The refusal was the worst kind of message: it named the one workaround that leaves no record
+ * of the read (exec_shell with sed/head/tail), which is what docs/limitations.md describes from
+ * the other side. read_file streams now, so the file's size is not a limit -- only the 64 KiB
+ * per-reply window is. */
+static void test_read_pages_an_oversized_file(void)
 {
-    TEST("read_file: over the 8 MiB single-read limit it refuses AND names a next step");
+    TEST("read_file: a file over the old 8 MiB ceiling pages instead of refusing");
     struct harness h;
     harness_up(&h);
 
-    /* 8 MiB + 1: the ceiling is on ONE read, so the answer is "page it with exec_shell",
-     * not a 9 MiB allocation. */
-    const char *path = ws_path("r/huge.bin");
+    /* 8 MiB + 1 of many short lines: past the old ceiling, and line-structured so the window can
+     * end on a boundary. Each line is "line N\n" sized, so the totals below are exact. */
+    const char *path = ws_path("r/huge.log");
     {
         sds body = sdsnewlen("", 0);
-        for (int i = 0; i < (8 * 1024 * 1024 + 1); i++)
-            body = sdscatlen(body, "z", 1);
+        for (int i = 0; i < 600000; i++)
+            body = sdscatprintf(body, "%06d a line of filler text\n", i);
+        CHECK(sdslen(body) > (size_t)(8 * 1024 * 1024), "the fixture really is over 8 MiB (%zu bytes)",
+              sdslen(body));
         CHECK(write_bytes(path, body, sdslen(body)), "the fixture was written");
         sdsfree(body);
     }
 
+    /* First window: no error, the same head marker the in-memory path emits, and the file is
+     * described by its real line count -- which the streaming reader learns in the same pass. */
     CHECK(run_tool(&h, "read_file", args_path(path)), "the callback fired");
-    CHECK(g_error != NULL, "it is an error");
-    CHECK(error_has("over the"), "the error states the size: %.120s", error_text());
-    CHECK(error_has("exec_shell"), "and hands the model a way forward: %.160s", error_text());
-    CHECK(g_result == NULL, "no partial content is handed back");
+    CHECK(g_error == NULL, "a file this size is readable now (got: %.160s)", error_text());
+    CHECK(g_result != NULL, "content came back");
+    CHECK(result_has("[lines 1-"), "the head marker says which lines: %.80s", result_text());
+    CHECK(result_has("of 600000]"), "and how many the file has: %.90s", result_text());
+    CHECK(result_has("000000 a line of filler text"), "including the first line");
+    CHECK(result_has("more lines follow"), "and how to continue");
 
-    /* The same ceiling, from edit_file's side: it must refuse rather than edit half a file
-     * (old_text has to be matched against the WHOLE file). */
+    /* Continuation: offset reaches the middle of a file the old code could not open at all. */
     cJSON *args = args_path(path);
-    cJSON_AddStringToObject(args, "old_text", "z");
-    cJSON_AddStringToObject(args, "new_text", "y");
-    CHECK(run_tool(&h, "edit_file", args), "the callback fired");
-    CHECK(error_has("limit for an edit"), "edit_file refuses an oversize file: %.160s", error_text());
-    CHECK(error_has("sed"), "and suggests exec_shell/sed: %.200s", error_text());
+    cJSON_AddNumberToObject(args, "offset", 500000);
+    CHECK(run_tool(&h, "read_file", args), "the callback fired");
+    CHECK(g_error == NULL, "the offset continues (got: %.120s)", error_text());
+    CHECK(result_has("499999 a line of filler text"), "from exactly the requested line: %.90s", result_text());
+
+    /* edit_file KEEPS the whole-file ceiling: old_text can sit anywhere, so a windowed read would
+     * silently miss the match or hit the wrong region. Refusing is the honest answer there. */
+    cJSON *edit = args_path(path);
+    cJSON_AddStringToObject(edit, "old_text", "000000 a line");
+    cJSON_AddStringToObject(edit, "new_text", "x");
+    CHECK(run_tool(&h, "edit_file", edit), "the callback fired");
+    CHECK(error_has("limit for an edit"), "edit_file still refuses an oversize file: %.160s", error_text());
 
     harness_down(&h);
 }
@@ -925,7 +943,7 @@ int main(void)
     test_read_whole_file_has_no_marker();
     test_read_window_marker_and_continuation();
     test_read_line_and_byte_budgets();
-    test_read_refuses_an_oversized_file();
+    test_read_pages_an_oversized_file();
     test_read_missing_file_is_an_error();
     test_list_dir_one_level();
     test_edit_single_match();

@@ -195,10 +195,14 @@ static void edc_tool_list_dir_cb(const char *name, int type, void *userdata)
     lctx->result = sdscatprintf(lctx->result, "%s%s\n", prefix, name);
 }
 
-/* The largest file a tool will read AT ALL. Larger than what read_file returns (64 KiB) on
- * purpose: paging through a big file must work, so the ceiling is on "one read", not on "the
- * file". Past this, the answer is "use offset/limit" or "this file cannot be edited", never an
- * allocation the process may not survive. */
+/* The largest file edit_file will load. read_file does NOT use this any more: it streams, so its
+ * only ceiling is EDC_READ_MAX_BYTES per reply and any file pages. edit_file genuinely needs the
+ * whole file -- old_text may sit anywhere in it, and a windowed read would silently miss the
+ * match or hit the wrong region -- so a file past this cannot be edited by the tool, and the
+ * refusal says so.
+ *
+ * The number is an allocation guard: the path came from the model, so its size is not something
+ * this process gets to trust. */
 #define EDC_READ_MAX_BYTES_TOTAL ((size_t)8 * 1024 * 1024)
 
 static sds fs_read_for_tool_capped_sized(const char *path, size_t max_bytes, size_t *size_out,
@@ -289,6 +293,26 @@ static int64_t count_lines(const char *p, size_t len)
     return (p[len - 1] == '\n') ? n : n + 1;
 }
 
+/* The one place the window's text is written, so a caller that collected the bytes some other way
+ * (read_file streams a file too large to load) cannot drift from the in-memory path. |whole| is
+ * the caller's answer to "is this the entire file, so no marker is needed". */
+static sds edc_fs_format_file_window(const char *body, size_t body_len, int64_t offset, int64_t taken,
+                                     int64_t total, bool line_cut, bool whole)
+{
+    sds out = sdsempty();
+    if (!whole)
+        out = sdscatprintf(out, "[lines %" PRId64 "-%" PRId64 " of %" PRId64 "%s]\n", offset, offset + taken - 1,
+                           total, line_cut ? ", cut at 64 KiB" : "");
+    out = sdscatlen(out, body, body_len);
+
+    /* How to fetch the rest -- worth saying only when something is left. */
+    if (line_cut)
+        out = sdscat(out, "\n[that line is longer than 64 KiB and was cut]\n");
+    else if (!whole && (offset + taken - 1) < total)
+        out = sdscatprintf(out, "\n[more lines follow: pass offset=%" PRId64 " to continue]\n", offset + taken);
+    return out;
+}
+
 /* Take the requested window out of |content|.
  *
  * Two linear passes (count, then locate) rather than a per-line seek: the first version
@@ -346,45 +370,54 @@ sds edc_fs_read_file_window(const char *p, size_t len, int64_t offset, int64_t l
         body_len = EDC_READ_MAX_BYTES;
 
     const bool whole = (offset == 1) && (taken == total) && (stop == len) && !line_cut;
-    sds out = sdsempty();
-    if (!whole)
-        out = sdscatprintf(out, "[lines %" PRId64 "-%" PRId64 " of %" PRId64 "%s]\n", offset, offset + taken - 1,
-                           (int64_t)total, line_cut ? ", cut at 64 KiB" : "");
-    out = sdscatlen(out, p + start, body_len);
-
-    /* How to fetch the rest -- worth saying only when something is left. */
-    if (line_cut)
-        out = sdscat(out, "\n[that line is longer than 64 KiB and was cut]\n");
-    else if (!whole && (offset + taken - 1) < total)
-        out = sdscatprintf(out, "\n[more lines follow: pass offset=%" PRId64 " to continue]\n", offset + taken);
-
-    return out;
+    return edc_fs_format_file_window(p + start, body_len, offset, taken, total, line_cut, whole);
 }
 
+/* Read through the STREAMING window, so the file's size stops being a limit.
+ *
+ * This used to load the whole file (up to 8 MiB) and cut the requested lines out of it, which
+ * made a 9 MiB log unreadable and told the model to go and use `sed -n` instead -- the one
+ * answer that leaves no record of the read anywhere. Only the window costs memory now, so a
+ * file of any size pages, and EDC_READ_MAX_BYTES below is what bounds one reply.
+ *
+ * The output shape is edc_fs_format_file_window's, exactly as the in-memory path produced it:
+ * that formatter exists so the two cannot drift (it was written for this caller).
+ *
+ * Not applicable to edit_file: old_text can sit anywhere in the file, so a windowed read would
+ * miss it. That one keeps its whole-file ceiling and says why. */
 static sds edc_tool_read_file_io(struct fs_job *job, EdcError **error)
 {
-    EdcError *gerror = NULL;
-    size_t size = 0;
-    sds content = edc_file_read_capped(job->safe_path, EDC_READ_MAX_BYTES_TOTAL, &size, &gerror);
-    if (!content)
-    {
-        /* Refused for size, not for I/O: say what to do, not just how big it is. A message
-         * that stops at "8 MB is too big" leaves the model with no next step. */
-        if (size > EDC_READ_MAX_BYTES_TOTAL)
-            edc_error_set(error, EDC_ERR_INVAL,
-                          "Error: '%s' is %zu bytes, over the %zu-byte single-read limit. This tool cannot "
-                          "page a file this large; use exec_shell (e.g. `sed -n '1,200p'`, `head`, `tail`) "
-                          "to read a range.",
-                          job->arg_path ? job->arg_path : "(file)", size, EDC_READ_MAX_BYTES_TOTAL);
-        else
-            edc_error_set(error, EDC_ERR_FAILED, "%s", gerror->message);
-        edc_error_free(gerror);
+    const int64_t offset = job->offset > 0 ? job->offset : 1;
+    const int64_t limit = job->limit > 0 ? job->limit : EDC_READ_MAX_LINES;
+
+    int64_t taken = 0;
+    int64_t total = 0;
+    bool line_cut = false;
+    sds body = edc_file_read_line_window(job->safe_path, offset, limit, EDC_READ_MAX_BYTES, &taken, &total,
+                                         &line_cut, error);
+    if (!body)
         return NULL;
+
+    /* An empty file, or an offset past the end. Saying so beats an empty reply: the model can act
+     * on "the file has 5 lines" and cannot act on nothing. */
+    if (taken == 0 || total == 0)
+    {
+        sds msg = sdscatprintf(sdsempty(), "[no line %" PRId64 ": the file has %" PRId64 " line(s)]\n",
+                               offset, total);
+        sdsfree(body);
+        return msg;
     }
-    /* The window is computed from the bytes; |content| stays owned here. */
-    sds window = edc_fs_read_file_window(content, sdslen(content), job->offset > 0 ? job->offset : 1, job->limit);
-    sdsfree(content);
-    return window;
+
+    /* Same BOM rule as the in-memory path: on Windows a leading BOM is metadata, so it must not
+     * show up as an invisible character in what the model reads. Only at offset 1 -- anywhere
+     * else the BOM is not at the window's start. */
+    if (offset == 1)
+        body = edc_fs_strip_bom_for_tool(body, edc_platform_bom_is_metadata(), NULL);
+
+    const bool whole = (offset == 1) && (taken == total) && !line_cut;
+    sds out = edc_fs_format_file_window(body, sdslen(body), offset, taken, total, line_cut, whole);
+    sdsfree(body);
+    return out;
 }
 
 static sds edc_tool_write_file_io(struct fs_job *job, EdcError **error)
@@ -456,8 +489,9 @@ static void edc_tool_create_read_file(struct edc_toolbox *tb)
     /* Both halves of this are now true: the window really exists (offset/limit), and the tool
      * really bounds itself at 2000 lines or 64 KiB -- which is why it keeps its output whole
      * instead of letting the generic cap cut it mid-line with no way to continue. */
-    edc_tool_set_guidelines(tool, "A read returns at most 2000 lines or 64 KiB; when a file is longer the "
-                                  "first line says which lines you got, and offset fetches the rest.");
+    edc_tool_set_guidelines(tool, "A read returns at most 2000 lines or 64 KiB regardless of the file's "
+                                  "size; when a file is longer the first line says which lines you got, and "
+                                  "offset fetches the rest.");
     edc_tool_set_keep_full_output(tool, true);
     edc_toolbox_register(tb, tool);
 }
