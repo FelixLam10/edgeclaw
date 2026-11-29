@@ -7,6 +7,7 @@
 #include "edc_syntax_lang.h"
 #include "edc_string_utils.h"
 #include "edc_toolbox.h"
+#include "edc_utf8.h"
 #include "edc_tools.h"
 #include "sds.h"
 #include "utarray.h"
@@ -1014,6 +1015,22 @@ static sds edc_tool_edit_file_io(struct fs_job *job, EdcError **error)
         }
     }
     size_t content_len = sdslen(content);
+
+    /* Refuse a file whose bytes are not UTF-8 before touching anything. The write re-encodes the
+     * whole buffer from this read plus |new_text|, and |new_text| came from the model as UTF-8: in
+     * a GBK or UTF-16 file the untouched bytes would keep their encoding while the replaced region
+     * silently became UTF-8, leaving a file that is both mixed and undecodable. Nothing in the
+     * result would look wrong. (A NUL byte is legal UTF-8, so a text file with one still edits;
+     * only genuinely undecodable bytes are refused.) */
+    if (!edc_utf8_is_valid(content, content_len))
+    {
+        edc_error_set(error, EDC_ERR_INVAL,
+                      "Error: '%s' is not valid UTF-8, so editing it as text would corrupt the bytes that "
+                      "the replacement does not touch. Convert it to UTF-8 first, or change it with a tool "
+                      "that preserves its encoding.",
+                      path ? path : "(file)");
+        goto cleanup;
+    }
 
     size_t old_len = strlen(old_text);
     unsigned int count;

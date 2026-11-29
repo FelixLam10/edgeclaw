@@ -907,6 +907,38 @@ static void test_edit_matches_across_line_endings(void)
     harness_down(&h);
 }
 
+/* An edit re-encodes the whole file from what it read plus new_text, which arrived as UTF-8. In a
+ * GBK or UTF-16 file the untouched bytes keep their encoding while the replaced region becomes
+ * UTF-8 -- a file that is both mixed and undecodable, with nothing in the result looking wrong.
+ * Refusing is the only honest answer, and it has to happen before anything is written. */
+static void test_edit_refuses_non_utf8(void)
+{
+    TEST("edit_file: a file whose bytes are not UTF-8 is refused, never half-converted");
+    struct harness h;
+    harness_up(&h);
+
+    /* GBK for 中文 is D6 D0 CE C4. D6 is a valid 2-byte lead, but D0 is not a continuation byte,
+     * so this is not UTF-8 -- and it is exactly what a file written on a Chinese Windows looks
+     * like. */
+    const char *gbk = ws_path("e/gbk.txt");
+    CHECK(write_bytes(gbk, "\xD6\xD0\xCE\xC4\nhello\n", 11), "the GBK fixture was written");
+    CHECK(run_tool(&h, "edit_file", edit_args(gbk, "hello", "HELLO", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(error_has("not valid UTF-8"), "it is refused with a reason: %.160s", error_text());
+    CHECK(file_is(gbk, "\xD6\xD0\xCE\xC4\nhello\n"), "and the file is byte-identical afterwards");
+
+    /* The same edit on a valid UTF-8 file with multi-byte characters still works: the check must
+     * not turn into a refusal of anything non-ASCII. */
+    const char *utf8 = ws_path("e/utf8.txt");
+    CHECK(write_lit(utf8, "中文\nhello\n"), "the UTF-8 fixture was written");
+    CHECK(run_tool(&h, "edit_file", edit_args(utf8, "hello", "HELLO", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a UTF-8 file with non-ASCII text is editable (got: %.160s)", error_text());
+    CHECK(file_is(utf8, "中文\nHELLO\n"), "and the multi-byte text survives untouched");
+
+    harness_down(&h);
+}
+
 /* edit_file emits a unified diff so the TUI can paint added/removed rows. Verify
  * the generated text has the hunk structure tree-sitter-diff highlights. */
 static void test_edit_diff_text(void)
@@ -959,6 +991,7 @@ int main(void)
     test_edit_argument_validation();
     test_edit_preserves_untouched_bytes();
     test_edit_matches_across_line_endings();
+    test_edit_refuses_non_utf8();
     test_edit_diff_text();
 
     log_info("");
