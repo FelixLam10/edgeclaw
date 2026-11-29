@@ -4,6 +4,7 @@
 #include "edc_error.h"
 #include "sds.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <uv.h>
@@ -18,6 +19,28 @@ sds edc_file_read(const char *path, EdcError **error);
  * when it could be determined, refused calls included. */
 sds edc_file_read_capped(const char *path, size_t max_bytes, size_t *out_size, EdcError **error);
 bool edc_file_write(const char *path, const char *content, ssize_t len, EdcError **error);
+
+/* Read lines [|offset|, |offset| + |limit|) from |path| without holding the file in memory.
+ *
+ * The counterpart of edc_file_read_capped() for a file too big to allocate: the window is the
+ * only thing that costs memory. That is what lets a reader page a file of any size instead of
+ * refusing it -- a refusal is what pushes a caller to a shell command, where the read stops
+ * being recorded anywhere.
+ *
+ * |offset| is 1-based (clamped to 1). |limit| <= 0 means "no line ceiling", still bounded by
+ * |max_bytes|. The window is cut
+ *   - at a line boundary when the NEXT whole line would pass |max_bytes|, or
+ *   - inside the first line when that single line alone exceeds |max_bytes|, which is reported
+ *     through |out_line_cut| so the caller can say so rather than pretend the line ended there.
+ *
+ * One sequential pass. |out_total| (optional) receives the file's line count, counted as the
+ * same pass goes past the window, so the caller can describe the window exactly instead of
+ * guessing. |out_taken| (optional) receives the number of lines the window holds, which the
+ * caller cannot always recover from the bytes (a cut line, a file ending without a newline).
+ * A trailing newline does not open an extra line; an empty file has 0 lines.
+ * Returns the window's bytes (caller frees), or NULL with |error| set. */
+sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
+                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, EdcError **error);
 
 /* Restrict |path| to its owner: 0700 for a directory, 0600 for a regular file.
  *

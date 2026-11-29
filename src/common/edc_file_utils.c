@@ -121,6 +121,178 @@ sds edc_file_read_capped(const char *path, size_t max_bytes, size_t *out_size, E
     return edc_file_read(path, error);
 }
 
+/* The chunk size for the streaming read. Large enough that a big file costs one syscall per 64 KiB
+ * rather than one per line, small enough that the transient buffer is nothing next to the window. */
+#define EDC_READ_CHUNK ((size_t)64 * 1024)
+
+sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
+                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, EdcError **error)
+{
+    if (out_taken)
+        *out_taken = 0;
+    if (out_total)
+        *out_total = 0;
+    if (out_line_cut)
+        *out_line_cut = false;
+    if (offset < 1)
+        offset = 1;
+    if (limit <= 0)
+        limit = INT64_MAX;
+    if (max_bytes == 0)
+        max_bytes = (size_t)-1;
+
+    /* Reject a directory here, as edc_file_read_capped() does: opening one succeeds on POSIX and
+     * the failure would then surface as a read error with a confusing errno. */
+    uv_fs_t stat_req;
+    if (uv_fs_stat(g_file_loop, &stat_req, path, NULL) < 0)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "stat '%s' failed: %s", path, uv_strerror((int)stat_req.result));
+        uv_fs_req_cleanup(&stat_req);
+        return NULL;
+    }
+    const bool is_dir = (stat_req.statbuf.st_mode & S_IFDIR) != 0;
+    uv_fs_req_cleanup(&stat_req);
+    if (is_dir)
+    {
+        edc_error_set(error, EDC_ERR_INVAL, "'%s' is a directory", path);
+        return NULL;
+    }
+
+    uv_fs_t req;
+    const int fd = (int)uv_fs_open(g_file_loop, &req, path, O_RDONLY, 0, NULL);
+    uv_fs_req_cleanup(&req);
+    if (fd < 0)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "open '%s' failed: %s", path, uv_strerror(fd));
+        return NULL;
+    }
+
+    sds window = sdsempty();   /* the bytes returned */
+    sds line = sdsempty();     /* the line being assembled, never longer than max_bytes */
+    char *chunk = (char *)malloc(EDC_READ_CHUNK);
+    int64_t lineno = 1;        /* the line the next byte belongs to */
+    int64_t taken = 0;         /* complete lines in |window| */
+    bool line_capped = false;  /* this line already exceeds max_bytes; stop buffering it */
+    bool closed = false;       /* the window took what it can; only counting remains */
+    bool cut = false;
+    bool failed = false;
+
+    if (!chunk)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory buffering a read of '%s'", path);
+        sdsfree(window);
+        sdsfree(line);
+        uv_fs_close(g_file_loop, &req, fd, NULL);
+        uv_fs_req_cleanup(&req);
+        return NULL;
+    }
+
+    for (;;)
+    {
+        uv_buf_t buf = uv_buf_init(chunk, (unsigned int)EDC_READ_CHUNK);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &buf, 1, -1, NULL);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            uv_fs_req_cleanup(&req);
+            failed = true;
+            break;
+        }
+        uv_fs_req_cleanup(&req);
+        if (got == 0)
+            break;
+
+        for (ssize_t i = 0; i < got; i++)
+        {
+            const char b = chunk[i];
+
+            if (!closed && lineno >= offset)
+            {
+                if (sdslen(line) < max_bytes)
+                    line = sdscatlen(line, &b, 1);
+                else
+                    line_capped = true; /* keep scanning, but stop growing */
+            }
+
+            if (b != '\n')
+                continue;
+
+            /* A line ended: decide what it does to the window, then start the next one. */
+            const size_t line_len = sdslen(line);
+            if (!closed && lineno >= offset)
+            {
+                if (taken == 0)
+                {
+                    /* The first line is always taken; if it alone is over the budget it is cut
+                     * here and the window is closed on it. */
+                    window = sdscatsds(window, line);
+                    taken = 1;
+                    if (line_capped)
+                    {
+                        cut = true;
+                        closed = true;
+                    }
+                }
+                else if (line_capped || sdslen(window) + line_len > max_bytes)
+                {
+                    closed = true; /* the budget ends the window at the PREVIOUS boundary */
+                }
+                else
+                {
+                    window = sdscatsds(window, line);
+                    taken++;
+                }
+                if (!closed && taken >= limit)
+                    closed = true;
+            }
+            sdsclear(line);
+            line_capped = false;
+            lineno++;
+        }
+    }
+
+    /* The last line has no newline: it is a line all the same, and needs the same decision. */
+    if (!failed && !closed && sdslen(line) > 0 && lineno >= offset)
+    {
+        const size_t line_len = sdslen(line);
+        if (taken == 0)
+        {
+            window = sdscatsds(window, line);
+            taken = 1;
+            if (line_capped)
+            {
+                cut = true;
+                closed = true;
+            }
+        }
+        else if (!line_capped && sdslen(window) + line_len <= max_bytes)
+        {
+            window = sdscatsds(window, line);
+            taken++;
+        }
+        lineno++;
+    }
+
+    uv_fs_close(g_file_loop, &req, fd, NULL);
+    uv_fs_req_cleanup(&req);
+    sdsfree(line);
+    free(chunk);
+
+    if (failed)
+    {
+        sdsfree(window);
+        return NULL;
+    }
+
+    if (out_taken)
+        *out_taken = taken;
+    if (out_total)
+        *out_total = lineno - 1;
+    if (out_line_cut)
+        *out_line_cut = cut;
+    return window;
+}
+
 bool edc_file_write(const char *path, const char *content, ssize_t len, EdcError **error)
 {
     size_t write_len = (len < 0) ? strlen(content) : (size_t)len;
