@@ -53,7 +53,9 @@
  *  - Symlinks are not followed (a cycle would never terminate); a depth cap backs that up
  *    for the platforms/filesystems that cannot report a link at all.
  *  - Text files may have CRLF line endings, so a trailing '\r' is stripped per line.
- *  - A file containing a NUL byte in its first 8 KiB is treated as binary and skipped.
+ *  - A file with a NUL byte anywhere is treated as binary and skipped, and its hits are rolled
+ *    back: the scan streams line by line, so a NUL in line 900 must not leave the matches from
+ *    lines 1-899 in the result.
  *  - The glob matcher is case-insensitive on Windows (its filesystems are) and
  *    case-sensitive elsewhere.
  *  - Paths in the result are relative to the search root, joined with '/', so the output
@@ -61,7 +63,6 @@
 
 #define EDC_SEARCH_MAX_LINE 500        /* characters kept per matching line */
 #define EDC_SEARCH_DEFAULT_LIMIT 100   /* matches, when the caller names no limit */
-#define EDC_SEARCH_MAX_FILE_BYTES (8u * 1024u * 1024u)
 /* Total bytes of result text. `limit` bounds the number of matches, not their size: a model
  * that asks for limit=100000 in /usr produced ~9.8 MB, which would blow up the context it is
  * meant to inform. 64 KiB is far more than any useful answer and small enough to be safe. */
@@ -283,62 +284,81 @@ static void append_hit(struct search_job *job, const char *full, int lineno, con
     job->matches++;
 }
 
-/* Scan one file for matches. Runs on the pool thread. */
+/* One file's scan: what the line callback needs, plus the state a binary file has to undo. */
+struct grep_scan
+{
+    struct search_job *job;
+    struct edc_regex *re;
+    const char *full;
+    size_t out_before;   /* sdslen(job->out) when this file started */
+    int64_t matches_before;
+    bool binary;
+};
+
+static bool grep_on_line(const char *line, size_t len, int64_t lineno, void *ctx)
+{
+    struct grep_scan *s = (struct grep_scan *)ctx;
+    if (job_stop(s->job))
+        return false;
+
+    /* A NUL means this is not text. The file was read whole before, so the check ran first and a
+     * binary file produced nothing; streamed, the check rides along and the file's hits are rolled
+     * back below, so a NUL in line 900 cannot leave the first 899 lines' matches in the result. */
+    if (memchr(line, '\0', len) != NULL)
+    {
+        s->binary = true;
+        return false;
+    }
+
+    /* CRLF: the '\r' belongs to the line ending, not to the text. */
+    if (len > 0 && line[len - 1] == '\r')
+        len--;
+
+    /* The matchers take a C string, and |line| is NUL-terminated; |len| still bounds it, since a
+     * line may hold a NUL of its own (handled above). */
+    const bool hit = s->job->literal ? find_literal(line, s->job->pattern, s->job->ignore_case) != NULL
+                                     : edc_regex_match(s->re, line, len);
+    if (hit)
+        append_hit(s->job, s->full, (int)lineno, line, len);
+    return true;
+}
+
+/* Scan one file for matches. Runs on the pool thread.
+ *
+ * Streamed line by line, so the file's size is not a limit: memory is one line, not the file. It used
+ * to read the whole file through a reader capped at 8 MiB and, past that, return silently -- the
+ * search then reported "no matches" for a file that was never searched. That was a false negative
+ * with nothing in the output to reveal it, and it is why there is no ceiling here at all. */
 static void grep_file(struct search_job *job, const char *full, struct edc_regex *re)
 {
     if (job_stop(job))
         return;
 
-    /* The size ceiling is enforced by the reader itself (before it allocates), so a 2 GB file
-     * in the tree costs one stat instead of 2 GB of memory -- and there is no second place
-     * that has to remember to check. */
-    EdcError *gerror = NULL;
-    sds content = edc_file_read_capped(full, EDC_SEARCH_MAX_FILE_BYTES, NULL, &gerror);
-    if (!content)
-    {
-        if (gerror)
-            edc_error_free(gerror);
-        return; /* unreadable (permissions, raced deletion) is not an error of the search */
-    }
-    job->files_scanned++;
+    struct grep_scan s;
+    s.job = job;
+    s.re = re;
+    s.full = full;
+    s.out_before = job->out ? sdslen(job->out) : 0;
+    s.matches_before = job->matches;
+    s.binary = false;
 
-    /* The whole buffer, not a prefix: the matcher/`find_literal` stop at a NUL, so a NUL
-     * further in would silently end that line's match candidate -- a false negative with no
-     * trace in the output. Reading the file is already done; this second pass is cheap. */
-    if (memchr(content, '\0', sdslen(content)) != NULL)
+    EdcError *gerror = NULL;
+    const bool read_ok = edc_file_scan_lines(full, grep_on_line, &s, &gerror);
+    if (gerror)
+        edc_error_free(gerror);
+    if (!read_ok)
+        return; /* unreadable (permissions, raced deletion) is not an error of the search */
+
+    if (s.binary)
     {
-        sdsfree(content); /* binary: no useful lines to show */
+        /* Undo this file's hits: it is not text, so none of them were real matches. */
+        if (job->out)
+            sdsrange(job->out, 0, (ssize_t)(s.out_before ? s.out_before - 1 : -1));
+        job->matches = s.matches_before;
         return;
     }
 
-    int lineno = 0;
-    const char *p = content;
-    const char *end = content + sdslen(content);
-    while (p < end && !job_stop(job))
-    {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        const char *line_end = nl ? nl : end;
-        /* CRLF: the '\r' belongs to the line ending, not to the text. */
-        size_t len = (size_t)(line_end - p);
-        if (len > 0 && p[len - 1] == '\r')
-            len--;
-        lineno++;
-
-        sds line = sdsnewlen(p, len);
-        bool hit;
-        if (job->literal)
-            hit = find_literal(line, job->pattern, job->ignore_case) != NULL;
-        else
-            hit = edc_regex_match(re, line, sdslen(line));
-        if (hit)
-            append_hit(job, full, lineno, line, len);
-        sdsfree(line);
-
-        if (!nl)
-            break;
-        p = nl + 1;
-    }
-    sdsfree(content);
+    job->files_scanned++;
 }
 
 /* edc_dir_foreach's callback carries no "which directory am I in", so each level passes

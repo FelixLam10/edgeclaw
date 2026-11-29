@@ -183,6 +183,72 @@ static void test_grep_through_the_real_tool(void)
     rmdir(root);
 }
 
+/* A file over the old 8 MiB ceiling must be SEARCHED, not skipped.
+ *
+ * The reader used to cap at 8 MiB and grep returned silently past it, so a large log with an ERROR
+ * in it reported "no matches" -- a false negative with nothing in the output to reveal it. The file
+ * is streamed now, so its size is not a limit. */
+static void test_grep_reaches_a_file_over_8_mib(void)
+{
+    TEST("grep: a file larger than 8 MiB is searched, not skipped");
+
+    char root[1024];
+    test_tmp_template(root, sizeof(root), "edc_search_big");
+    if (!mkdtemp(root))
+    {
+        CHECK(false, "mkdtemp failed");
+        return;
+    }
+
+    /* ~9 MiB of filler with the needle near the END, so a search that stops early (or reads only a
+     * prefix) misses it. Each line is short, which is the ordinary shape of a log. */
+    sds line = sdsnew("2026-01-01 filler filler filler filler filler filler filler\n");
+    const size_t want_lines = 9 * 1024 * 1024 / sdslen(line) + 1;
+    sds path = sdscatprintf(sdsempty(), "%s/big.log", root);
+    {
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL, "the fixture was created: %s", path);
+        if (f)
+        {
+            for (size_t i = 0; i + 1 < want_lines; i++)
+                fwrite(line, 1, sdslen(line), f);
+            fputs("NEEDLE-AT-THE-END\n", f);
+            fclose(f);
+        }
+    }
+    {
+        FILE *probe = fopen(path, "rb");
+        long size = 0;
+        if (probe)
+        {
+            fseek(probe, 0, SEEK_END);
+            size = ftell(probe);
+            fclose(probe);
+        }
+        CHECK(size > 8 * 1024 * 1024, "the fixture really is over 8 MiB (%ld bytes)", size);
+    }
+
+    struct harness h;
+    harness_up(&h, root);
+
+    cJSON *args = cJSON_CreateObject();
+    cJSON_AddStringToObject(args, "pattern", "NEEDLE-AT-THE-END");
+    cJSON_AddStringToObject(args, "path", root);
+    CHECK(run_tool(&h, "grep", args), "the callback fired");
+    cJSON_Delete(args);
+
+    const char *text = g_result ? g_result : "";
+    CHECK(strstr(text, "NEEDLE-AT-THE-END") != NULL,
+          "the match at the end of a 9 MiB file was found: %.200s", text);
+    CHECK(strstr(text, "big.log:") != NULL, "and it is attributed to the right file");
+
+    harness_down(&h);
+    remove(path);
+    sdsfree(path);
+    sdsfree(line);
+    rmdir(root);
+}
+
 static void test_find_through_the_real_tool(void)
 {
     TEST("find on a real loop: lists files, runs on the pool");
@@ -352,6 +418,7 @@ int main(void)
     edc_test_workspace(); /* open the disposable store before anything writes */
     log_info("test_tools_search_loop: grep/find through the real toolbox");
     test_grep_through_the_real_tool();
+    test_grep_reaches_a_file_over_8_mib();
     test_find_through_the_real_tool();
     test_grep_bad_input_does_not_crash();
     test_non_native_root_spelling_keeps_paths_relative();
