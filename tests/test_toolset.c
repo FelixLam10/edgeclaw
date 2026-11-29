@@ -675,6 +675,38 @@ static void test_search_tools_flip_the_search_rule(void)
     edc_toolbox_free(after);
 }
 
+/* The file tools against exec_shell. Same lesson as the search rule below: exec_shell's
+ * description sounds universal, so unless the prose says otherwise the model reads and writes
+ * through it -- and a read or edit done that way leaves no record (docs/limitations.md quotes
+ * a session with 917 exec_shell calls to 1 read_file). The rules are emitted only when the
+ * shell is actually declared, because without it the model cannot reach `cat` anyway. */
+static void test_file_tools_preference_rule(void)
+{
+    TEST("render_prompt: file tools are preferred over the shell, and only when both are declared");
+
+    /* Shell + both file tools: one rule each, naming the tool to use instead. */
+    struct edc_toolbox *full = bare_toolbox();
+    add_tool(full, "exec_shell", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
+    add_tool(full, "read_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
+    add_tool(full, "edit_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
+    sds prose = edc_toolset_render_prompt(full, EDC_TOOL_SCOPE_NORMAL, NULL);
+    CHECK(strstr(prose, "Read files with read_file") != NULL, "reading names read_file: %.200s", prose);
+    CHECK(strstr(prose, "Change a file with edit_file") != NULL, "editing names edit_file");
+    CHECK(strstr(prose, "sed -i") != NULL, "and names the shell habit it replaces");
+    sdsfree(prose);
+    edc_toolbox_free(full);
+
+    /* The file tools alone: no shell, so the rules would be noise and must not appear. */
+    struct edc_toolbox *noshell = bare_toolbox();
+    add_tool(noshell, "read_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
+    add_tool(noshell, "edit_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
+    sds quiet = edc_toolset_render_prompt(noshell, EDC_TOOL_SCOPE_NORMAL, NULL);
+    CHECK(strstr(quiet, "Read files with read_file") == NULL, "without exec_shell the rule is absent");
+    CHECK(strstr(quiet, "Read a file before editing it") != NULL, "but the read-before-edit rule stays");
+    sdsfree(quiet);
+    edc_toolbox_free(noshell);
+}
+
 /* The schema `description` is what the model reads when choosing a function. Guidelines live
  * only in the prose <tools> section, which is weaker; so the "prefer the dedicated tool"
  * guidance must ALSO be in each schema description. Otherwise the model keeps reaching for
@@ -1070,6 +1102,7 @@ int main(void)
     test_resolve_always_reflects_the_current_set();
     test_render_prompt_is_terse_and_ruleful();
     test_search_tools_flip_the_search_rule();
+    test_file_tools_preference_rule();
     test_search_preference_is_in_the_schema_description();
     test_read_file_window();
     test_read_capped();

@@ -211,6 +211,8 @@ static sds edc_context_build_contract(const char *workspace)
         "**Guidelines.**\n"
         "- Explain what you are about to do before doing it.\n"
         "- Multi-step work: plan with `todowrite` first, then execute step by step, updating it as you go.\n"
+        "- Read and change files with `read_file` / `edit_file` / `write_file`, not `cat` or `sed -i` through "
+        "`exec_shell`: work done in the shell leaves no record of what was read or changed.\n"
         "- Verify after changing something (re-read the file, run the test, check the output).\n"
         "- When a tool fails, read the error and take a different approach; do not repeat the same call.\n"
         "- Look things up with tools before asking; ask when the tools genuinely cannot answer.\n"

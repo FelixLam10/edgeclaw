@@ -452,7 +452,7 @@ static void edc_tool_create_read_file(struct edc_toolbox *tb)
     EDC_LL_APPEND(struct edc_tool_param, params, edc_tool_param_new("offset", edc_param_int_type("1-based line to start from (default 1)", 1, G_MAXINT64), false));
     EDC_LL_APPEND(struct edc_tool_param, params, edc_tool_param_new("limit", edc_param_int_type("How many lines to read (default 2000)", 1, 100000), false));
     struct edc_tool *tool = edc_tool_new(name, desc, params, edc_tool_exec_read_file_async);
-    edc_tool_set_snippet(tool, "Read a file (whole, or a line range)");
+    edc_tool_set_snippet(tool, "Read a file (whole or a line range); preferred over cat/head/tail");
     /* Both halves of this are now true: the window really exists (offset/limit), and the tool
      * really bounds itself at 2000 lines or 64 KiB -- which is why it keeps its output whole
      * instead of letting the generic cap cut it mid-line with no way to continue. */
@@ -1048,9 +1048,9 @@ static void edc_tool_create_edit_file(struct edc_toolbox *tb)
     const char *name = "edit_file";
     const char *desc =
         "Perform a small, exact replacement in one file by replacing old_text with new_text. Use this for narrow text "
-        "substitutions with old_text copied from read_file. For multi-file, structural, or generated code edits, "
-        "prefer apply_patch. If old_text matches multiple times, provide more context or set occurrence, line_hint, "
-        "replace_all, and expected_replacements. Shows closest-match diagnostics on failure.";
+        "substitutions with old_text copied from read_file; for a change spanning several files, call it once per "
+        "file rather than rewriting whole files. If old_text matches multiple times, provide more context or set "
+        "occurrence, line_hint, replace_all, and expected_replacements. Shows closest-match diagnostics on failure.";
 
     struct edc_tool_param *path = edc_tool_param_new("path", edc_param_str_type("The file path to edit", NULL), true);
     struct edc_tool_param *old_text =
@@ -1077,7 +1077,8 @@ static void edc_tool_create_edit_file(struct edc_toolbox *tb)
     struct edc_tool_param *params[] = {
         path, old_text, new_text, replace_all, occurrence, line_hint, expected_replacements, NULL};
     struct edc_tool *tool = edc_tool_new_v(name, desc, params, edc_tool_exec_edit_file_async);
-    edc_tool_set_snippet(tool, "Replace an exact snippet in a file (disambiguate when it repeats)");
+    edc_tool_set_snippet(tool, "Replace an exact snippet in a file; preferred over sed -i (disambiguate when "
+                             "it repeats)");
     edc_tool_set_guidelines(tool, "Read the file first: old_text must match it byte for byte.");
     edc_toolbox_register(tb, tool);
 }
