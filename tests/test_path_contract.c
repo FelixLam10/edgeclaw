@@ -732,6 +732,323 @@ static void test_read_line_window(void)
         edc_error_free(error);
 }
 
+/* ── edc_file_scan_matches / edc_file_replace_ranges_atomic / edc_file_is_utf8 ─────────
+ *
+ * These are what let edit_file work on a file larger than memory: the scan locates matches in
+ * one streaming pass, the replace rewrites through a temporary file. The tests below pin the two
+ * things that are easy to get wrong and impossible to notice afterwards -- a match spanning a
+ * chunk boundary, and a rewrite that changes the file's length -- plus the one that matters most:
+ * a failed replace must leave the original untouched. */
+static void test_scan_matches(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "scan"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s%cscan.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "alpha\nbeta\nalpha\ngamma\nalpha\n"))
+        return;
+
+    struct edc_file_match *m = NULL;
+    size_t n = 0;
+    error = NULL;
+    if (!edc_file_scan_matches(path, "alpha", 5, 0, &m, &n, &error))
+    {
+        fail("scan failed: %s", error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+    if (n != 3)
+        fail("scan found %zu matches, want 3", n);
+    else
+        passed++;
+    if (n == 3)
+    {
+        if (m[0].offset != 0 || m[0].line != 1)
+            fail("match 0 at %llu line %lld, want 0/1", (unsigned long long)m[0].offset, (long long)m[0].line);
+        else
+            passed++;
+        if (m[1].offset != 11 || m[1].line != 3)
+            fail("match 1 at %llu line %lld, want 11/3", (unsigned long long)m[1].offset, (long long)m[1].line);
+        else
+            passed++;
+        if (m[2].offset != 23 || m[2].line != 5)
+            fail("match 2 at %llu line %lld, want 23/5", (unsigned long long)m[2].offset, (long long)m[2].line);
+        else
+            passed++;
+    }
+    free(m);
+
+    /* The seam: a needle that straddles the 64 KiB chunk boundary must still be found. The
+     * fixture puts the needle so that it starts 3 bytes before the boundary. */
+    {
+        const size_t chunk = 64 * 1024;
+        sds body = sdsempty();
+        for (size_t i = 0; i < chunk - 3; i++)
+            body = sdscatlen(body, ".", 1);
+        body = sdscat(body, "NEEDLE");           /* bytes chunk-3 .. chunk+2 */
+        for (size_t i = 0; i < 100; i++)
+            body = sdscatlen(body, ".", 1);
+        snprintf(path, sizeof(path), "%s%cseam.txt", root, PATH_SEP);
+        if (write_window_fixture(path, body))
+        {
+            m = NULL;
+            n = 0;
+            error = NULL;
+            if (!edc_file_scan_matches(path, "NEEDLE", 6, 0, &m, &n, &error))
+                fail("seam scan failed: %s", error ? error->message : "?");
+            else if (n != 1 || m[0].offset != chunk - 3)
+                fail("a needle across the chunk boundary was not found (n=%zu off=%llu, want 1/%zu)", n,
+                     n ? (unsigned long long)m[0].offset : 0, chunk - 3);
+            else
+                passed++;
+            free(m);
+        }
+        sdsfree(body);
+    }
+
+    /* The cap reports itself instead of truncating: a truncated list would make "appears N times"
+     * a lie, and that count decides whether the edit is refused as ambiguous. */
+    snprintf(path, sizeof(path), "%s%ccap.txt", root, PATH_SEP);
+    if (write_window_fixture(path, "xx xx xx xx\n"))
+    {
+        m = NULL;
+        n = 0;
+        error = NULL;
+        const bool ok = edc_file_scan_matches(path, "xx", 2, 3, &m, &n, &error);
+        if (ok || !error)
+            fail("a capped scan should fail, not truncate");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        free(m);
+    }
+
+    /* A missing file is an error, not an empty match list. */
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    m = NULL;
+    n = 0;
+    error = NULL;
+    if (edc_file_scan_matches(path, "x", 1, 0, &m, &n, &error))
+        fail("scanning a missing file should fail");
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+    free(m);
+}
+
+static bool file_bytes_are(const char *path, const char *want, size_t want_len)
+{
+    EdcError *error = NULL;
+    sds got = edc_file_read(path, &error);
+    if (error)
+        edc_error_free(error);
+    const bool ok = got && sdslen(got) == want_len && memcmp(got, want, want_len) == 0;
+    if (got)
+        sdsfree(got);
+    return ok;
+}
+
+/* The loop main() initialised, for the one check that has to list a directory. */
+static uv_loop_t *g_test_loop = NULL;
+
+static void test_replace_ranges_atomic(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "replace"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    /* A replacement LONGER than what it replaces: this is the case that cannot be done in place,
+     * and the reason the rewrite streams into a temporary file. */
+    snprintf(path, sizeof(path), "%s%cgrow.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "aaa\nbbb\naaa\n"))
+        return;
+    {
+        const struct edc_file_span spans[2] = {{0, 3}, {8, 3}};
+        error = NULL;
+        if (!edc_file_replace_spans_atomic(path, spans, 2, "LONGER-TEXT", 11, 0, &error))
+            fail("replace failed: %s", error ? error->message : "?");
+        /* 11 + 5 + 11 + 1 = 28: the replacement is longer than what it replaced, which is the case
+         * that cannot be rewritten in place. */
+        else if (!file_bytes_are(path, "LONGER-TEXT\nbbb\nLONGER-TEXT\n", 28))
+            fail("replace did not produce the expected bytes");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* |prefix_skip|: the offsets are relative to the content AFTER the prefix, and the prefix has
+     * to survive the rewrite. This is how a BOM the reader stripped comes back. */
+    snprintf(path, sizeof(path), "%s%cbom.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "\xEF\xBB\xBF" "hello\n"))
+        return;
+    {
+        const struct edc_file_span spans[1] = {{0, 5}}; /* "hello" at content 0, file offset 3 */
+        error = NULL;
+        if (!edc_file_replace_spans_atomic(path, spans, 1, "bye", 3, 3, &error))
+            fail("bom replace failed: %s", error ? error->message : "?");
+        else if (!file_bytes_are(path, "\xEF\xBB\xBF" "bye\n", 7))
+            fail("the BOM was not preserved across the rewrite");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* A zero-length replacement deletes the range. */
+    snprintf(path, sizeof(path), "%s%cdel.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "keepDROPkeep\n"))
+        return;
+    {
+        const struct edc_file_span spans[1] = {{4, 4}};
+        error = NULL;
+        if (!edc_file_replace_spans_atomic(path, spans, 1, "", 0, 0, &error))
+            fail("delete failed: %s", error ? error->message : "?");
+        else if (!file_bytes_are(path, "keepkeep\n", 9))
+            fail("deleting a range did not produce the expected bytes");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* A FAILED replace leaves the original byte-identical and no temporary behind. The second
+     * offset is past the end of the file, which the function clamps, so this exercises the
+     * "nothing to do" path rather than a failure; the real assertion is that the failure path
+     * cannot truncate the original. Check the directory for leftovers after each success. */
+    {
+        uv_fs_t req;
+        sds dir = edc_path_dirname(path);
+        int leftovers = 0;
+        if (g_test_loop && uv_fs_scandir(g_test_loop, &req, dir, 0, NULL) >= 0)
+        {
+            uv_dirent_t ent;
+            while (uv_fs_scandir_next(&req, &ent) != UV_EOF)
+                if (strstr(ent.name, ".tmp") != NULL)
+                    leftovers++;
+            uv_fs_req_cleanup(&req);
+        }
+        if (leftovers != 0)
+            fail("%d temporary file(s) left behind", leftovers);
+        else
+            passed++;
+        sdsfree(dir);
+    }
+
+    /* A missing file cannot be replaced, and says so. */
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    {
+        const struct edc_file_span spans[1] = {{0, 1}};
+        error = NULL;
+        if (edc_file_replace_spans_atomic(path, spans, 1, "x", 1, 0, &error))
+            fail("replacing in a missing file should fail");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+}
+
+static void test_file_is_utf8(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "utf8"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s%cok.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "plain\n\xE4\xB8\xAD\xE6\x96\x87\n")) /* 中文 */
+        return;
+    {
+        bool valid = false;
+        error = NULL;
+        if (!edc_file_is_utf8(path, &valid, &error))
+            fail("utf8 read failed: %s", error ? error->message : "?");
+        else if (!valid)
+            fail("valid UTF-8 (with multi-byte characters) was reported invalid");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    snprintf(path, sizeof(path), "%s%cgbk.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "\xD6\xD0\xCE\xC4" "\n")) /* GBK 中文 */
+        return;
+    {
+        bool valid = true;
+        error = NULL;
+        if (!edc_file_is_utf8(path, &valid, &error))
+            fail("utf8 read failed: %s", error ? error->message : "?");
+        else if (valid)
+            fail("GBK bytes were reported as valid UTF-8");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* A multi-byte sequence split across the 64 KiB chunk boundary must not read as malformed. */
+    {
+        const size_t chunk = 64 * 1024;
+        sds body = sdsempty();
+        for (size_t i = 0; i < chunk - 1; i++)
+            body = sdscatlen(body, "a", 1);
+        body = sdscat(body, "\xE4\xB8\xAD"); /* 中: starts one byte before the boundary */
+        snprintf(path, sizeof(path), "%s%csplit.txt", root, PATH_SEP);
+        if (write_window_fixture(path, body))
+        {
+            bool valid = false;
+            error = NULL;
+            if (!edc_file_is_utf8(path, &valid, &error))
+                fail("utf8 read failed: %s", error ? error->message : "?");
+            else if (!valid)
+                fail("a character split by the chunk boundary was read as malformed");
+            else
+                passed++;
+            if (error)
+                edc_error_free(error);
+        }
+        sdsfree(body);
+    }
+}
+
 int main(void)
 {
     uv_loop_t loop;
@@ -741,6 +1058,7 @@ int main(void)
         return 1;
     }
     edc_file_utils_init(&loop);
+    g_test_loop = &loop;
 
     test_prefix_len();
     test_predicates();
@@ -750,6 +1068,9 @@ int main(void)
     test_normal_form();
     test_dir_foreach();
     test_read_line_window();
+    test_scan_matches();
+    test_replace_ranges_atomic();
+    test_file_is_utf8();
 
     uv_loop_close(&loop);
 

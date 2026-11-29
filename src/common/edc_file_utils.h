@@ -49,6 +49,58 @@ sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, s
                               int64_t *out_taken, int64_t *out_total, bool *out_line_cut, bool want_total,
                               bool *out_at_eof, EdcError **error);
 
+/* One occurrence of a needle, as the streaming scanner reports it. */
+struct edc_file_match
+{
+    uint64_t offset; /* 0-based byte offset of the first byte */
+    int64_t line;    /* 1-based line the match starts on */
+};
+
+/* Find every non-overlapping occurrence of |needle| in |path|, leftmost first, in one sequential
+ * pass over 64 KiB chunks -- the same seam trick as edc_file_read_line_window(): the bytes at a
+ * chunk boundary are re-examined from the previous chunk's tail, so a needle spanning one is still
+ * found. Memory is O(matches), never O(file).
+ *
+ * |max_matches| caps the collection (0 = no cap); hitting it is reported as a failure rather than
+ * a silent truncation, because a truncated list would make "appears N times" a lie. |needle_len|
+ * 0 matches nothing, which keeps a caller's empty needle from scanning forever.
+ * |*out| is malloc'd and freed with free(); |*out_count| counts it. */
+bool edc_file_scan_matches(const char *path, const char *needle, size_t needle_len, size_t max_matches,
+                           struct edc_file_match **out, size_t *out_count, EdcError **error);
+
+/* Read at most |cap| bytes starting at |offset| (0-based). For a bounded context preview: reading
+ * a whole file to quote 25 bytes around a match is what forced edit_file to hold it all. Returns
+ * an empty sds at EOF, or NULL with |error| set. */
+sds edc_file_read_range(const char *path, uint64_t offset, size_t cap, EdcError **error);
+
+/* A region to replace, in bytes, relative to the content the caller matched against. */
+struct edc_file_span
+{
+    uint64_t offset;
+    uint64_t len;
+};
+
+/* Replace each span with |replacement|, atomically.
+ *
+ * |spans| must be sorted and non-overlapping. Their lengths may differ: an editor that deletes a
+ * match and the newline after it needs one byte more than the match itself.
+ *
+ * The work streams into a temporary file beside the original, which is then renamed over it, so:
+ *   - memory is O(1) in the file's size, whatever the replacement's length;
+ *   - the original is never truncated in place -- an error or a crash mid-way leaves it exactly as
+ *     it was (the temporary is removed), where in-place rewriting left half a file.
+ *
+ * |prefix_skip| is how many leading bytes of the file the spans do NOT cover, copied through
+ * verbatim. The temporary sits in the same directory so the rename stays inside one filesystem, and
+ * it takes the original's mode. */
+bool edc_file_replace_spans_atomic(const char *path, const struct edc_file_span *spans, size_t n,
+                                   const char *replacement, size_t replacement_len, uint64_t prefix_skip,
+                                   EdcError **error);
+
+/* TRUE when every byte of |path| is part of a well-formed UTF-8 sequence, checked in one streaming
+ * pass. |*out_valid| is set whenever the file could be read; the return value reports the read. */
+bool edc_file_is_utf8(const char *path, bool *out_valid, EdcError **error);
+
 /* Restrict |path| to its owner: 0700 for a directory, 0600 for a regular file.
  *
  * Used for the app's own state -- the workspace it keeps (which holds the transcripts and
