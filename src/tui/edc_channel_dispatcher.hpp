@@ -32,7 +32,9 @@ class IChannelHost
   public:
     virtual ~IChannelHost() = default;
 
-    // In history-only mode live output is not shown (command replies excepted).
+    // Whether the read-only history view is currently shown. Purely informational
+    // (m376): history is a separate model/widget, so live output is never gated
+    // on this -- it always goes to the live chat model.
     virtual bool InHistoryView() const = 0;
 
     // Persist + show one live output (the displayed session), or write only into

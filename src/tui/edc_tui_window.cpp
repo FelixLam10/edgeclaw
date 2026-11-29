@@ -71,6 +71,35 @@ static void DisableFocusReporting()
     std::fflush(stdout);
 }
 
+/* m376: history is a separate read-only view with its own ChatWidget. The chat
+ * pane is rendered directly by RenderMain(), but mouse/wheel events reach it
+ * through |container_|'s child list. This router sits in that slot and forwards
+ * events to whichever pane is on screen, so scrolling/clicking the history view
+ * drives history_widget_, not the live one underneath. It is deliberately NOT
+ * focusable (keyboard belongs to the input box); only mouse events are routed. */
+class ChatPaneRouter : public ::ftxui::ComponentBase
+{
+  public:
+    ChatPaneRouter(std::shared_ptr<ChatWidget> live, std::shared_ptr<ChatWidget> history,
+                   std::function<bool()> in_history)
+        : live_(std::move(live)), history_(std::move(history)), in_history_(std::move(in_history))
+    {
+    }
+    bool OnEvent(::ftxui::Event event) override
+    {
+        return (in_history_() ? history_ : live_)->OnEvent(std::move(event));
+    }
+    ::ftxui::Element OnRender() override
+    {
+        return (in_history_() ? history_ : live_)->Render();
+    }
+
+  private:
+    std::shared_ptr<ChatWidget> live_;
+    std::shared_ptr<ChatWidget> history_;
+    std::function<bool()> in_history_;
+};
+
 // CSI I is focus-in; matched with Event::Special below (event equality
 // compares only the raw input bytes).
 static const ::ftxui::Event kFocusIn = ::ftxui::Event::Special("\x1b[I");
@@ -204,6 +233,10 @@ TUIWindow::TUIWindow(int sandbox_override, std::shared_ptr<const port::ITerminal
     session_model_ = std::make_shared<model::SessionModel>();
 
     chat_widget_ = std::make_shared<ChatWidget>(chat_model_);
+    /* History is a separate read-only view with its OWN model (m376). Live
+     * messages therefore keep landing in chat_model_/chat_widget_ while a task
+     * history is on screen; Esc is just a view swap, not a snapshot restore. */
+    history_widget_ = std::make_shared<ChatWidget>(); // self-owned, separate model
     task_widget_ = std::make_shared<TaskWidget>();
     todo_widget_ = std::make_shared<TodoWidget>();
     working_indicator_ = std::make_shared<ui::WorkingIndicatorView>();
@@ -236,7 +269,11 @@ TUIWindow::TUIWindow(int sandbox_override, std::shared_ptr<const port::ITerminal
     // for them as soon as the entry lands in the box (they arrive in a few milliseconds).
     input_->SetRecallHook([this](const std::string &entry) { OnRecalledHistory(entry); });
 
-    container_ = ::ftxui::Container::Vertical({chat_widget_, input_}, &focused_);
+    /* Route chat-pane mouse/wheel events to the widget currently on screen
+     * (m376). RenderMain draws the active pane through this router as well, so
+     * its hit box and its OnEvent stay in sync across a view swap. */
+    chat_router_ = std::make_shared<ChatPaneRouter>(chat_widget_, history_widget_, [this] { return history_view_; });
+    container_ = ::ftxui::Container::Vertical({chat_router_, input_}, &focused_);
 
     // Left pane = chat + input + footer (see RenderMain); right pane = the task tree
     // (TaskWidget) with the todo list (TodoWidget) stacked under it. Both sections
@@ -961,7 +998,9 @@ void TUIWindow::TickAnimations()
     // sidebar. The "Copied to clipboard" chip floats over the chat pane's own
     // top-right corner as an overlay, and asking for a frame while it is up is what
     // keeps the fade moving (an idle screen is not redrawn otherwise).
-    auto chat = chat_widget_->Render();
+    /* History is a separate read-only view (m376): render its own widget while
+     * it is up. The live widget keeps its model untouched underneath. */
+    auto chat = history_view_ ? history_widget_->Render() : chat_widget_->Render();
     const auto toast_now = std::chrono::steady_clock::now();
 
     /* The update notice. An overlay rather than a layout row, and translucent (see
@@ -1655,25 +1694,11 @@ void TUIWindow::ExitHistoryView()
     if (!history_view_)
         return;
     history_view_ = false;
-    /* Restore the live chat model exactly as it was before the history view
-     * replaced the pane. Replaying the transcript (the old behaviour) would
-     * drop bubbles that arrived while the reader was still on the live tab,
-     * because the DB page is a snapshot of persisted history, not the current
-     * in-process view. */
-    if (chat_snapshot_)
-    {
-        model::ChatModel::Snapshot snap = std::move(*chat_snapshot_);
-        chat_snapshot_.reset();
-        chat_widget_->Clear();
-        chat_model_->RestoreSnapshot(std::move(snap));
-        chat_widget_->ScrollToBottom();
-    }
-    else
-    {
-        chat_widget_->Clear();
-        const std::string id = session_model_->displayed_id();
-        LoadChatTranscript(id.empty() ? nullptr : id.c_str());
-    }
+    /* m376: history is a separate read-only view. The live chat model was never
+     * touched while it was up (live messages kept arriving in chat_widget_), so
+     * leaving the view is just a swap back -- no snapshot restore and no DB
+     * replay. Drop the history view's own bubbles so the next entry starts clean. */
+    history_widget_->Clear();
     if (screen_)
         screen_->RequestAnimationFrame();
 }
@@ -1726,13 +1751,13 @@ void TUIWindow::RenderTaskHistory(const std::string &payload)
     }
     cJSON_Delete(root);
 
-    /* History view: this replaces the chat pane; live output stops until Esc.
-     * Save the live model first so Esc can put it back without a DB replay. */
-    if (!chat_snapshot_)
-        chat_snapshot_ = std::make_unique<model::ChatModel::Snapshot>(chat_model_->TakeSnapshot());
-    chat_widget_->Clear();
+    /* m376: fill the SEPARATE history view. The live chat_widget_/chat_model_
+     * keep receiving live output while this view is up, so Esc is just a swap
+     * back and nothing the reader was looking at is lost. Re-entering history
+     * always starts from a clean history view (no stale snapshot to restore). */
+    history_widget_->Clear();
     for (const auto &bubble : bubbles)
-        chat_widget_->AddMessage(bubble);
+        history_widget_->AddMessage(bubble);
     history_view_ = true;
     screen_ ? screen_->RequestAnimationFrame() : void();
 }

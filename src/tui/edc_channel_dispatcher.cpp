@@ -131,11 +131,10 @@ void ChannelDispatcher::OnTaskSnapshot(const std::string &json)
 
 void ChannelDispatcher::OnChatMessage(const port::ChatMessageEvent &event)
 {
-    // History view: live output is neither shown nor written to the transcript.
-    // Command replies (System) are the exception -- typing a command must give
-    // feedback.
-    if (host_.InHistoryView() && event.kind != port::ChatKind::System)
-        return;
+    // m376: history is a separate read-only view. There is no longer any reason
+    // to gate live output here -- every message goes into the live chat model,
+    // which keeps receiving output while the history view is up. Showing it is
+    // the host's business (it renders whichever view is active).
 
     // Display gate (moved from core to the frontend): the displayed session shows
     // only its active task's output -- a non-active task's output is silent.
