@@ -569,6 +569,49 @@ static sds edc_edit_file_try_create(const char *path, sds safe_path, const char 
     return NULL;
 }
 
+/* The file's line ending, decided by its first newline: 2 = CRLF, 1 = LF, 0 = no newline. */
+static int edit_file_eol_of(const char *text, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (text[i] == '\n')
+            return (i > 0 && text[i - 1] == '\r') ? 2 : 1;
+    return 0;
+}
+
+/* Re-spell every line ending in |text| as CRLF (eol == 2) or LF (eol == 1). NULL when the text
+already used that ending, so the caller can tell "no conversion needed" from "converted". */
+static sds edit_file_respell_eol(const char *text, int eol)
+{
+    const char *nl = (eol == 2) ? "\r\n" : "\n";
+    const size_t nl_len = (eol == 2) ? 2u : 1u;
+    sds out = sdsempty();
+    size_t run = 0;
+    for (size_t i = 0; text[i];)
+    {
+        size_t skip = 0;
+        if (text[i] == '\r' && text[i + 1] == '\n')
+            skip = 2;
+        else if (text[i] == '\n')
+            skip = 1;
+        if (skip == 0)
+        {
+            i++;
+            continue;
+        }
+        out = sdscatlen(out, text + run, i - run);
+        out = sdscatlen(out, nl, nl_len);
+        i += skip;
+        run = i;
+    }
+    out = sdscat(out, text + run);
+    if (strcmp(out, text) == 0)
+    {
+        sdsfree(out);
+        return NULL;
+    }
+    return out;
+}
+
 static void edc_edit_file_find_matches(const char *content, const char *old_text, size_t old_len, UT_array **positions,
                                        UT_array **line_nums, unsigned int *out_count)
 {
@@ -881,6 +924,10 @@ static sds edc_tool_edit_file_io(struct fs_job *job, EdcError **error)
     UT_array *line_nums = NULL;
     UT_array *selected = NULL;
     sds result = NULL;
+    /* The needles re-spelled to the file's own line ending, when byte-for-byte matching missed.
+     * Declared here, before the first goto, so cleanup can always free them. */
+    sds old_text_eol = NULL;
+    sds new_text_eol = NULL;
 
     EdcError *gerror = NULL;
     bool had_bom = false;
@@ -915,6 +962,34 @@ static sds edc_tool_edit_file_io(struct fs_job *job, EdcError **error)
     size_t old_len = strlen(old_text);
     unsigned int count;
     edc_edit_file_find_matches(content, old_text, old_len, &positions, &line_nums, &count);
+
+    /* A model writes "\n"; a file checked out with CRLF holds "\r\n", so byte-for-byte matching
+     * misses on every multi-line old_text. That miss is what teaches the model this tool is
+     * unreliable and sends it to `sed -i`. Retry ONCE with the needle re-spelled to the file's own
+     * line ending -- both halves, so the replacement cannot introduce the other one and leave the
+     * file mixed. Only the needle is converted; the file keeps its bytes. */
+    if (count == 0)
+    {
+        const int file_eol = edit_file_eol_of(content, content_len);
+        sds again = file_eol ? edit_file_respell_eol(old_text, file_eol) : NULL;
+        if (again)
+        {
+            utarray_free(positions);
+            utarray_free(line_nums);
+            positions = NULL;
+            line_nums = NULL;
+            old_text_eol = again;
+            old_text = old_text_eol;
+            old_len = sdslen(old_text_eol);
+            edc_edit_file_find_matches(content, old_text, old_len, &positions, &line_nums, &count);
+            if (count > 0)
+            {
+                new_text_eol = edit_file_respell_eol(new_text, file_eol);
+                if (new_text_eol)
+                    new_text = new_text_eol;
+            }
+        }
+    }
 
     if (count == 0)
     {
@@ -970,6 +1045,10 @@ static sds edc_tool_edit_file_io(struct fs_job *job, EdcError **error)
 cleanup:
     if (content)
         sdsfree(content);
+    if (old_text_eol)
+        sdsfree(old_text_eol);
+    if (new_text_eol)
+        sdsfree(new_text_eol);
     /* safe_path is owned by the job and freed by after_cb -- do not free it here. */
     if (positions)
         utarray_free(positions);

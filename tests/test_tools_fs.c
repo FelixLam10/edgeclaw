@@ -843,6 +843,50 @@ static void test_edit_preserves_untouched_bytes(void)
     harness_down(&h);
 }
 
+/* A model writes LF; a file checked out with CRLF holds CRLF. Byte-for-byte matching therefore
+ * missed on every multi-line old_text -- which is what taught the model that this tool is
+ * unreliable and sent it to `sed -i`. The retry converts ONLY the needle: the file must keep its
+ * own ending, and the replacement must not introduce the other one. */
+static void test_edit_matches_across_line_endings(void)
+{
+    TEST("edit_file: an LF needle matches a CRLF file, and the file stays CRLF");
+    struct harness h;
+    harness_up(&h);
+
+    const char *crlf = ws_path("e/crlf.txt");
+    CHECK(write_lit(crlf, "alpha\r\nbeta\r\ngamma\r\ndelta\r\n"), "the CRLF fixture was written");
+
+    /* Single line: no conversion is involved, so this must behave exactly as before. */
+    CHECK(run_tool(&h, "edit_file", edit_args(crlf, "alpha", "ALPHA", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a single-line edit on a CRLF file works (got: %s)", error_text());
+    CHECK(file_is(crlf, "ALPHA\r\nbeta\r\ngamma\r\ndelta\r\n"), "and nothing else moved");
+
+    /* Multi-line, LF needle against a CRLF file: the retry is what makes this match. */
+    CHECK(run_tool(&h, "edit_file", edit_args(crlf, "beta\ngamma", "BETA\nGAMMA", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a multi-line LF needle matches the CRLF file (got: %s)", error_text());
+    CHECK(file_is(crlf, "ALPHA\r\nBETA\r\nGAMMA\r\ndelta\r\n"),
+          "and the replacement took the FILE's ending, so the file is not left mixed");
+
+    /* The other direction: a CRLF needle against an LF file. */
+    TEST("edit_file: a CRLF needle matches an LF file, and writes LF back");
+    const char *lf = ws_path("e/lf.txt");
+    CHECK(write_lit(lf, "one\ntwo\nthree\n"), "the LF fixture was written");
+    CHECK(run_tool(&h, "edit_file", edit_args(lf, "two\r\nthree", "TWO\r\nTHREE", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a multi-line CRLF needle matches the LF file (got: %s)", error_text());
+    CHECK(file_is(lf, "one\nTWO\nTHREE\n"), "and the file keeps LF throughout");
+
+    /* A needle that genuinely is not there still misses: the retry must not invent a match. */
+    CHECK(run_tool(&h, "edit_file", edit_args(lf, "nosuch\nthing", "x", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(error_has("old_text not found"), "a real miss is still reported as one: %.80s", error_text());
+    CHECK(file_is(lf, "one\nTWO\nTHREE\n"), "and the file is untouched");
+
+    harness_down(&h);
+}
+
 /* edit_file emits a unified diff so the TUI can paint added/removed rows. Verify
  * the generated text has the hunk structure tree-sitter-diff highlights. */
 static void test_edit_diff_text(void)
@@ -894,6 +938,7 @@ int main(void)
     test_edit_create_convention();
     test_edit_argument_validation();
     test_edit_preserves_untouched_bytes();
+    test_edit_matches_across_line_endings();
     test_edit_diff_text();
 
     log_info("");
