@@ -465,18 +465,31 @@ static void test_read_pages_an_oversized_file(void)
     CHECK(g_error == NULL, "the offset continues (got: %.120s)", error_text());
     CHECK(result_has("499999 a line of filler text"), "from exactly the requested line: %.90s", result_text());
 
-    /* edit_file KEEPS the whole-file ceiling: old_text can sit anywhere, so a windowed read would
-     * silently miss the match or hit the wrong region. Refusing is the honest answer there. */
+    /* edit_file has no size ceiling either: the matches are located in one streaming pass and the
+     * rewrite streams through a temporary file, so an 18 MB file is edited like a small one. It used
+     * to refuse here, and the refusal pointed at `sed`/`perl` -- which hold the whole file themselves
+     * as soon as the change spans lines. */
     cJSON *edit = args_path(path);
     cJSON_AddStringToObject(edit, "old_text", "000000 a line");
-    cJSON_AddStringToObject(edit, "new_text", "x");
+    cJSON_AddStringToObject(edit, "new_text", "EDITED");
     CHECK(run_tool(&h, "edit_file", edit), "the callback fired");
-    CHECK(error_has("limit for an edit"), "edit_file still refuses an oversize file: %.160s", error_text());
-    /* And it must not hand the model to the shell: `sed`/`perl` also hold the whole file once the
-     * change spans lines, and a shell edit leaves no record of what was changed. */
-    CHECK(!error_has("exec_shell") && !error_has("sed"),
-          "the refusal does not suggest a shell edit: %.200s", error_text());
-    CHECK(error_has("write_file"), "it names the tool that CAN do it: %.200s", error_text());
+    CHECK(g_error == NULL, "an oversize file is editable now (got: %.200s)", error_text());
+    CHECK(result_has("Successfully edited"), "and the result says so: %.80s", result_text());
+
+    /* Read one line back: the edit landed, and nothing else in the file moved. Line 1 must now read
+     * "EDITED of filler text", and the last line must still be intact -- a rewrite that lost its tail
+     * (or wrote the wrong region) would show up here. */
+    CHECK(run_tool(&h, "read_file", args_path(path)), "the callback fired");
+    CHECK(result_has("000000: EDITED of filler text") || result_has("EDITED of filler text"),
+          "line 1 now reads EDITED: %.80s", result_text());
+    CHECK(result_has("000001 a line of filler text"), "line 2 is untouched: %.80s", result_text());
+    CHECK(!result_has("000000 a line"), "the replaced text is gone");
+
+    cJSON *tail = args_path(path);
+    cJSON_AddNumberToObject(tail, "offset", 599999);
+    CHECK(run_tool(&h, "read_file", tail), "the callback fired");
+    CHECK(result_has("599998 a line of filler text"),
+          "the tail of an 18 MB file survived the rewrite: %.90s", result_text());
 
     harness_down(&h);
 }

@@ -1,4 +1,4 @@
-﻿#include "edc_compat.h"
+#include "edc_compat.h"
 #include "edc_error.h"
 #include "edc_file_utils.h"
 #include "edc_platform.h"
@@ -196,18 +196,11 @@ static void edc_tool_list_dir_cb(const char *name, int type, void *userdata)
     lctx->result = sdscatprintf(lctx->result, "%s%s\n", prefix, name);
 }
 
-/* The largest file edit_file will load. read_file does NOT use this any more: it streams, so its
- * only ceiling is EDC_READ_MAX_BYTES per reply and any file pages. edit_file genuinely needs the
- * whole file -- old_text may sit anywhere in it, and a windowed read would silently miss the
- * match or hit the wrong region -- so a file past this cannot be edited by the tool, and the
- * refusal says so.
- *
- * The number is an allocation guard: the path came from the model, so its size is not something
- * this process gets to trust. */
-#define EDC_READ_MAX_BYTES_TOTAL ((size_t)8 * 1024 * 1024)
-
-static sds fs_read_for_tool_capped_sized(const char *path, size_t max_bytes, size_t *size_out,
-                                        bool *had_bom, EdcError **error);
+/* No tool reads a whole file any more. read_file pages with offset/limit, edit_file scans for its
+ * matches and rewrites through a temporary file, and the create probe reads a bounded prefix -- so
+ * there is no "largest file this will open", and a file's size is never trusted enough to be
+ * allocated. (The constant that used to sit here, EDC_READ_MAX_BYTES_TOTAL, is gone with the last
+ * caller: it existed only because the path came from the model and its size was not ours to trust.) */
 
 /* ── A leading UTF-8 BOM: metadata on Windows, content elsewhere ─────────────
  *
@@ -222,15 +215,6 @@ static sds fs_read_for_tool_capped_sized(const char *path, size_t max_bytes, siz
  *
  * |had_bom| reports what was dropped, so a rewrite can put it back: an edit must not change
  * bytes it was not asked to change. */
-static sds fs_read_for_tool(const char *path, bool *had_bom, EdcError **error)
-{
-    /* A tool never reads an unbounded file: the path came from the model, so the size is not
-     * something this process gets to trust (a 10 GB file used to be a 10 GB malloc). The
-     * ceiling is checked before the read; read_file can still see any file by paging with
-     * offset, and edit_file refuses and says why. */
-    return fs_read_for_tool_capped_sized(path, EDC_READ_MAX_BYTES_TOTAL, NULL, had_bom, error);
-}
-
 /* |size_out| is the file's size as the reader saw it, which is what tells "over the limit"
  * apart from "could not read": an unreadable file has no size worth reporting. */
 /* Strip a leading UTF-8 BOM when the platform treats one as metadata, reporting what was
@@ -255,19 +239,6 @@ sds edc_fs_strip_bom_for_tool(sds content, bool bom_is_metadata, bool *had_bom)
     if (had_bom)
         *had_bom = true;
     return edc_str_strip_utf8_bom(content);
-}
-
-static sds fs_read_for_tool_capped_sized(const char *path, size_t max_bytes, size_t *size_out,
-                                        bool *had_bom, EdcError **error)
-{
-    if (size_out)
-        *size_out = 0;
-
-    size_t size = 0;
-    sds content = edc_file_read_capped(path, max_bytes, &size, error);
-    if (size_out)
-        *size_out = size;
-    return edc_fs_strip_bom_for_tool(content, edc_platform_bom_is_metadata(), had_bom);
 }
 
 /* read_file's own ceilings. They exist because the tool has to bound itself: the toolbox's
@@ -596,9 +567,14 @@ static sds edc_edit_file_try_create(const char *path, sds safe_path, const char 
 
     if (old_text && old_text[0] == '\0')
     {
+        /* "Empty old_text" means create-or-overwrite, but never clobber a file that has content.
+         * Checking that used to read the whole file; a bounded prefix answers it without a ceiling,
+         * and the one case it cannot answer -- a file that is still all-whitespace past the prefix --
+         * is refused rather than guessed at. */
+#define EDC_CREATE_PROBE_BYTES ((size_t)64 * 1024)
         EdcError *gerror = NULL;
-        sds content = fs_read_for_tool(safe_path, NULL, &gerror);
-        if (!content)
+        sds head = edc_file_read_range(safe_path, 0, EDC_CREATE_PROBE_BYTES, &gerror);
+        if (!head)
         {
             if (gerror)
             {
@@ -607,14 +583,24 @@ static sds edc_edit_file_try_create(const char *path, sds safe_path, const char 
             }
             return NULL;
         }
-        sdstrim(content, " \t\r\n");
-        if (content[0] != '\0')
+        const bool full_probe = (sdslen(head) == EDC_CREATE_PROBE_BYTES);
+        sdstrim(head, " \t\r\n");
+        if (head[0] != '\0')
         {
-            sdsfree(content);
+            sdsfree(head);
             edc_error_set(error, EDC_ERR_EXEC, "Error: Cannot create file — %s already exists and is not empty.", path);
             return NULL;
         }
-        sdsfree(content);
+        sdsfree(head);
+        if (full_probe)
+        {
+            edc_error_set(error, EDC_ERR_EXEC,
+                          "Error: '%s' starts with nothing but whitespace but is larger than %zu bytes, so its "
+                          "remaining content cannot be checked without reading it all; use write_file to "
+                          "replace it outright.",
+                          path, EDC_CREATE_PROBE_BYTES);
+            return NULL;
+        }
         if (!edc_file_write(safe_path, new_text, -1, error))
         {
             return NULL;
@@ -669,57 +655,33 @@ static sds edit_file_respell_eol(const char *text, int eol)
     return out;
 }
 
-static void edc_edit_file_find_matches(const char *content, const char *old_text, size_t old_len, UT_array **positions,
-                                       UT_array **line_nums, unsigned int *out_count)
+/* Quote ~25 bytes either side of each of the first |max_preview| matches, for an ambiguity error.
+ *
+ * This used to slice a buffer holding the WHOLE file. A bounded read per preview keeps the message
+ * identical without making the caller hold anything: at most five matches, so at most five small
+ * reads. */
+static void edc_edit_file_format_match_list(const char *path, const struct edc_file_match *m, size_t count,
+                                            size_t old_len, unsigned int max_preview, sds *out)
 {
-    utarray_new(*positions, &ut_size_t_icd);
-    utarray_new(*line_nums, &ut_int64_icd);
-
-    /* Guard: strstr with empty needle matches at every position → infinite loop */
-    if (old_len == 0)
-    {
-        *out_count = 0;
-        return;
-    }
-
-    const char *scan = content;
-    int64_t current_line = 1;
-    const char *nl_scan = content;
-
-    while ((scan = strstr(scan, old_text)) != NULL)
-    {
-        size_t pos = (size_t)(scan - content);
-        while (nl_scan < scan)
-        {
-            if (*nl_scan == '\n')
-                current_line++;
-            nl_scan++;
-        }
-        utarray_push_back(*positions, &pos);
-        utarray_push_back(*line_nums, &current_line);
-        scan += old_len;
-    }
-    *out_count = utarray_len(*positions);
-}
-
-static void edc_edit_file_format_match_list(const char *content, size_t content_len, UT_array *positions,
-                                            UT_array *line_nums, size_t old_len, unsigned int count,
-                                            unsigned int max_preview, sds *out)
-{
-    unsigned int preview = MIN(count, max_preview);
+    const unsigned int preview = (unsigned int)(count < max_preview ? count : max_preview);
     for (unsigned int i = 0; i < preview; i++)
     {
-        size_t pos = *(size_t *)utarray_eltptr(positions, (unsigned)i);
-        int64_t ln = *(int64_t *)utarray_eltptr(line_nums, (unsigned)i);
-        size_t ctx_start = pos > 25 ? pos - 25 : 0;
-        size_t ctx_end = pos + old_len + 25;
-        if (ctx_end > content_len)
-            ctx_end = content_len;
+        const uint64_t at = m[i].offset;                 /* file-space offset */
+        const uint64_t ctx_start = at > 25 ? at - 25 : 0;
+        const uint64_t ctx_end = at + old_len + 25;
+        EdcError *e = NULL;
+        sds raw = edc_file_read_range(path, ctx_start, (size_t)(ctx_end - ctx_start), &e);
+        if (!raw)
+        {
+            if (e)
+                edc_error_free(e);
+            continue;
+        }
 
         sds ctx = sdsempty();
-        for (size_t ci = ctx_start; ci < ctx_end; ci++)
+        for (size_t ci = 0; ci < sdslen(raw); ci++)
         {
-            char c = content[ci];
+            const char c = raw[ci];
             if (c == '\n')
                 ctx = sdscat(ctx, "\\n");
             else if (c == '\t')
@@ -727,53 +689,30 @@ static void edc_edit_file_format_match_list(const char *content, size_t content_
             else
                 ctx = sdscatprintf(ctx, "%c", c);
         }
-        *out = sdscatprintf(*out, "\n  [%u] line %" PRId64 ": \"%s\"", i + 1, ln, ctx);
+        *out = sdscatprintf(*out, "\n  [%u] line %" PRId64 ": \"%s\"", i + 1, m[i].line, ctx);
         sdsfree(ctx);
+        sdsfree(raw);
     }
     if (count > max_preview)
-        *out = sdscatprintf(*out, "\n  ... and %u more matches", count - max_preview);
+        *out = sdscatprintf(*out, "\n  ... and %zu more matches", count - max_preview);
 }
 
-static bool edc_edit_file_select_all(unsigned int count, UT_array **selected, EdcError **error)
-{
-    for (unsigned int i = 0; i < count; i++)
-    {
-        unsigned int idx = i;
-        utarray_push_back(*selected, &idx);
-    }
-    return true;
-}
-
-static bool edc_edit_file_select_by_occurrence(unsigned int count, int64_t occurrence, UT_array **selected,
-                                               EdcError **error)
-{
-    if ((uint64_t)occurrence > count)
-    {
-        edc_error_set(error, EDC_ERR_EXEC,
-                      "Error: occurrence %" PRId64 " out of range; old_text appears %u times.", occurrence, count);
-        return false;
-    }
-    unsigned int idx = (unsigned int)(occurrence - 1);
-    utarray_push_back(*selected, &idx);
-    return true;
-}
-
-static bool edc_edit_file_select_by_line_hint(const char *content, size_t content_len, unsigned int count,
-                                              UT_array *line_nums, UT_array *positions, size_t old_len,
-                                              int64_t line_hint, UT_array **selected, EdcError **error)
+static bool edc_edit_file_select_by_line_hint(const char *path, const struct edc_file_match *m, size_t count,
+                                              size_t old_len, int64_t line_hint, int64_t *out_index,
+                                              EdcError **error)
 {
     int64_t best_dist = G_MAXINT64;
-    unsigned int best_idx = 0;
+    int64_t best_idx = 0;
     bool ambiguous = false;
 
-    for (unsigned int i = 0; i < count; i++)
+    for (size_t i = 0; i < count; i++)
     {
-        int64_t ln = *(int64_t *)utarray_eltptr(line_nums, (unsigned)i);
-        int64_t dist = ln > line_hint ? ln - line_hint : line_hint - ln;
+        const int64_t ln = m[i].line;
+        const int64_t dist = ln > line_hint ? ln - line_hint : line_hint - ln;
         if (dist < best_dist)
         {
             best_dist = dist;
-            best_idx = i;
+            best_idx = (int64_t)i;
             ambiguous = false;
         }
         else if (dist == best_dist)
@@ -783,23 +722,27 @@ static bool edc_edit_file_select_by_line_hint(const char *content, size_t conten
     if (ambiguous)
     {
         sds msg = sdsempty();
-        edc_edit_file_format_match_list(content, content_len, positions, line_nums, old_len, count, 5, &msg);
+        edc_edit_file_format_match_list(path, m, count, old_len, 5, &msg);
         edc_error_set(error, EDC_ERR_EXEC,
-                      "Error: line_hint %" PRId64 " is ambiguous; old_text appears %u times.%s", line_hint,
+                      "Error: line_hint %" PRId64 " is ambiguous; old_text appears %zu times.%s", line_hint,
                       count, msg);
         sdsfree(msg);
         return false;
     }
 
-    utarray_push_back(*selected, &best_idx);
+    *out_index = best_idx;
     return true;
 }
 
-static bool edc_edit_file_select_matches(const char *content, size_t content_len, unsigned int count,
-                                         UT_array *line_nums, UT_array *positions, size_t old_len, bool replace_all,
-                                         int64_t occurrence, int64_t line_hint, UT_array **selected, EdcError **error)
+/* Pick which matches to replace. Works from offsets and line numbers alone, so the caller never has
+ * to hold the file: |m| is what edc_file_scan_matches returned. |*selected| is malloc'd (free it) and
+ * holds indices into |m|, ascending. */
+static bool edc_edit_file_select_matches(const char *path, const struct edc_file_match *m, size_t count,
+                                         size_t old_len, bool replace_all, int64_t occurrence, int64_t line_hint,
+                                         size_t **selected, size_t *out_n, EdcError **error)
 {
-    utarray_new(*selected, &ut_uint_icd);
+    *selected = NULL;
+    *out_n = 0;
 
     if ((replace_all ? 1 : 0) + (occurrence > 0 ? 1 : 0) + (line_hint > 0 ? 1 : 0) > 1)
     {
@@ -813,57 +756,60 @@ static bool edc_edit_file_select_matches(const char *content, size_t content_len
         return false;
     }
 
+    size_t wanted = 1;
     if (replace_all)
-        return edc_edit_file_select_all(count, selected, error);
-
-    if (occurrence > 0)
-        return edc_edit_file_select_by_occurrence(count, occurrence, selected, error);
-
-    if (line_hint > 0)
-        return edc_edit_file_select_by_line_hint(content, content_len, count, line_nums, positions, old_len, line_hint,
-                                                 selected, error);
-
-    if (count > 1)
+        wanted = count;
+    else if (occurrence > 0 && (uint64_t)occurrence > count)
     {
-        sds msg = sdsempty();
-        edc_edit_file_format_match_list(content, content_len, positions, line_nums, old_len, count, 5, &msg);
         edc_error_set(error, EDC_ERR_EXEC,
-                      "Warning: old_text appears %u times. "
-                      "Provide more context, set occurrence, or set replace_all=true.%s",
-                      count, msg);
-        sdsfree(msg);
+                      "Error: occurrence %" PRId64 " out of range; old_text appears %zu times.", occurrence, count);
         return false;
     }
 
+    size_t *picked = (size_t *)malloc(wanted * sizeof(*picked));
+    if (!picked)
     {
-        unsigned int zero = 0;
-        utarray_push_back(*selected, &zero);
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory selecting matches");
+        return false;
     }
+
+    if (replace_all)
+    {
+        for (size_t i = 0; i < count; i++)
+            picked[i] = i;
+    }
+    else if (occurrence > 0)
+        picked[0] = (size_t)(occurrence - 1);
+    else if (line_hint > 0)
+    {
+        int64_t idx = 0;
+        if (!edc_edit_file_select_by_line_hint(path, m, count, old_len, line_hint, &idx, error))
+        {
+            free(picked);
+            return false;
+        }
+        picked[0] = (size_t)idx;
+    }
+    else
+    {
+        if (count > 1)
+        {
+            sds msg = sdsempty();
+            edc_edit_file_format_match_list(path, m, count, old_len, 5, &msg);
+            edc_error_set(error, EDC_ERR_EXEC,
+                          "Warning: old_text appears %zu times. "
+                          "Provide more context, set occurrence, or set replace_all=true.%s",
+                          count, msg);
+            sdsfree(msg);
+            free(picked);
+            return false;
+        }
+        picked[0] = 0;
+    }
+
+    *selected = picked;
+    *out_n = wanted;
     return true;
-}
-
-static void edc_edit_file_apply_replacements(const char *content, size_t content_len, const char *old_text,
-                                             size_t old_len, const char *new_text, UT_array *positions,
-                                             UT_array *selected, sds *out_content)
-{
-    size_t new_len = strlen(new_text);
-    *out_content = sdsempty();
-    size_t prev_end = 0;
-
-    for (unsigned int si = 0; si < utarray_len(selected); si++)
-    {
-        unsigned int idx = *(unsigned int *)utarray_eltptr(selected, si);
-        size_t start = *(size_t *)utarray_eltptr(positions, (unsigned)idx);
-        size_t end = start + old_len;
-
-        *out_content = sdscatlen(*out_content, content + prev_end, (ssize_t)(start - prev_end));
-        *out_content = sdscat(*out_content, new_text);
-        prev_end = end;
-
-        if (new_len == 0 && end < content_len && content[end - 1] != '\n' && content[end] == '\n')
-            prev_end++;
-    }
-    *out_content = sdscatlen(*out_content, content + prev_end, (ssize_t)(content_len - prev_end));
 }
 
 /* edit_file's I/O half. All 7 arguments were copied into the job on the runner -- the pool thread must not read args (§4.4). */
@@ -956,107 +902,85 @@ sds edc_fs_unified_diff(const char *path, const char *old_text, const char *new_
 
 static sds edc_tool_edit_file_io(struct fs_job *job, EdcError **error)
 {
-    /* Local names match the old implementation, so the whole body below is unchanged. */
     const char *path = job->arg_path;
-    sds safe_path = job->safe_path;
     const char *old_text = job->old_text;
     const char *new_text = job->new_text;
-    bool replace_all = job->replace_all;
-    int64_t occurrence = job->occurrence;
-    int64_t line_hint = job->line_hint;
-    int64_t expected_replacements = job->expected_replacements;
+    const bool replace_all = job->replace_all;
+    const int64_t occurrence = job->occurrence;
+    const int64_t line_hint = job->line_hint;
+    const int64_t expected_replacements = job->expected_replacements;
 
-    sds created = edc_edit_file_try_create(path, safe_path, old_text, new_text, error);
+    sds created = edc_edit_file_try_create(path, job->safe_path, old_text, new_text, error);
     if (created || *error)
     {
-        /* safe_path is the JOB's, freed by edc_fs_after_cb -- like the cleanup path below
-         * says. It was freed here as well, so every edit_file that took this early return
-         * ("Successfully created ...", "File not found", "already exists and is not empty")
-         * released the same sds twice and aborted the process with "free(): invalid pointer". */
+        /* safe_path is the JOB's, freed by edc_fs_after_cb -- do not free it here: every early
+         * return used to, and released the same sds twice ("free(): invalid pointer"). */
         return created;
     }
 
-    sds content = NULL;
-    UT_array *positions = NULL;
-    UT_array *line_nums = NULL;
-    UT_array *selected = NULL;
-    sds result = NULL;
-    /* The needles re-spelled to the file's own line ending, when byte-for-byte matching missed.
-     * Declared here, before the first goto, so cleanup can always free them. */
-    sds old_text_eol = NULL;
-    sds new_text_eol = NULL;
-
-    EdcError *gerror = NULL;
-    bool had_bom = false;
+    /* From here the file is never held in memory: the matches are located in one streaming pass and
+     * the rewrite is a second one, through a temporary file. That is what makes an edit of a 10 GB
+     * file work where a whole-file read (and its 8 MiB ceiling) could only refuse.
+     *
+     * The BOM is left alone on purpose. It used to be stripped on read and restored on write, which
+     * needed a flag carried across both; a streaming copy that never removes it cannot lose it, and
+     * matching against the raw file finds the same text one offset further in. */
+    bool valid_utf8 = true;
+    if (!edc_file_is_utf8(job->safe_path, &valid_utf8, error))
+        return NULL;
+    if (!valid_utf8)
     {
-        size_t size = 0;
-        /* Through the TOOL reader, not edc_file_read_capped(): only that one strips a leading
-         * BOM and reports it, and the report is what puts it back on write. Reading with the
-         * raw reader left had_bom permanently false, so the restore branch below was dead
-         * code and an edit silently dropped the BOM of any file that had one -- which on
-         * Windows is most files PowerShell created. It also means old_text now matches the
-         * same text read_file shows, which is the reason the strip exists at all. */
-        content = fs_read_for_tool_capped_sized(safe_path, EDC_READ_MAX_BYTES_TOTAL, &size, &had_bom, &gerror);
-        if (!content)
-        {
-            if (size > EDC_READ_MAX_BYTES_TOTAL)
-                /* No paging here on purpose: old_text must be matched against the WHOLE file,
-                 * so a partial read would silently miss (or hit the wrong) region. Refusing is
-                 * the honest answer. It must NOT suggest a shell edit: `sed`/`perl` also hold the
-                 * whole file when the change spans lines (the usual N/slurp form), and reaching for
-                 * the shell is the habit this tool exists to replace. */
-                edc_error_set(error, EDC_ERR_INVAL,
-                              "Error: '%s' is %zu bytes, over the %zu-byte limit for an edit. old_text is "
-                              "matched against the whole file, so this tool cannot work piecewise; a file "
-                              "this large needs write_file (a whole-file replace) instead.",
-                              path ? path : "(file)", size, EDC_READ_MAX_BYTES_TOTAL);
-            else
-                edc_error_set(error, EDC_ERR_FAILED, "%s", gerror->message);
-            edc_error_free(gerror);
-            goto cleanup;
-        }
-    }
-    size_t content_len = sdslen(content);
-
-    /* Refuse a file whose bytes are not UTF-8 before touching anything. The write re-encodes the
-     * whole buffer from this read plus |new_text|, and |new_text| came from the model as UTF-8: in
-     * a GBK or UTF-16 file the untouched bytes would keep their encoding while the replaced region
-     * silently became UTF-8, leaving a file that is both mixed and undecodable. Nothing in the
-     * result would look wrong. (A NUL byte is legal UTF-8, so a text file with one still edits;
-     * only genuinely undecodable bytes are refused.) */
-    if (!edc_utf8_is_valid(content, content_len))
-    {
+        /* The write re-encodes the file from what was read plus new_text (which the model produced
+         * as UTF-8). In a GBK or UTF-16 file the untouched bytes would keep their encoding while the
+         * replaced region became UTF-8 -- mixed and undecodable, with nothing in the result looking
+         * wrong. A NUL byte is legal UTF-8, so a text file with one still edits. */
         edc_error_set(error, EDC_ERR_INVAL,
                       "Error: '%s' is not valid UTF-8, so editing it as text would corrupt the bytes that "
                       "the replacement does not touch. Convert it to UTF-8 first, or change it with a tool "
                       "that preserves its encoding.",
                       path ? path : "(file)");
-        goto cleanup;
+        return NULL;
     }
 
+    /* A ceiling on the match COUNT, not on the file: each match costs 16 bytes here, and a needle
+     * that matches a million times is a request to narrow the edit, not to hold a gigabyte. */
+#define EDC_EDIT_MAX_MATCHES ((size_t)1000000)
+
+    struct edc_file_match *matches = NULL;
+    size_t count = 0;
+    sds old_text_eol = NULL;
+    sds new_text_eol = NULL;
+    size_t *selected = NULL;
+    size_t selected_n = 0;
+    sds result = NULL;
+
     size_t old_len = strlen(old_text);
-    unsigned int count;
-    edc_edit_file_find_matches(content, old_text, old_len, &positions, &line_nums, &count);
+    if (!edc_file_scan_matches(job->safe_path, old_text, old_len, EDC_EDIT_MAX_MATCHES, &matches, &count, error))
+        goto cleanup;
 
     /* A model writes "\n"; a file checked out with CRLF holds "\r\n", so byte-for-byte matching
      * misses on every multi-line old_text. That miss is what teaches the model this tool is
      * unreliable and sends it to `sed -i`. Retry ONCE with the needle re-spelled to the file's own
      * line ending -- both halves, so the replacement cannot introduce the other one and leave the
-     * file mixed. Only the needle is converted; the file keeps its bytes. */
+     * file mixed. Only the needle changes; the file keeps its bytes. */
     if (count == 0)
     {
-        const int file_eol = edit_file_eol_of(content, content_len);
+        sds head = edc_file_read_range(job->safe_path, 0, 4096, NULL);
+        const int file_eol = head ? edit_file_eol_of(head, sdslen(head)) : 0;
+        if (head)
+            sdsfree(head);
         sds again = file_eol ? edit_file_respell_eol(old_text, file_eol) : NULL;
         if (again)
         {
-            utarray_free(positions);
-            utarray_free(line_nums);
-            positions = NULL;
-            line_nums = NULL;
+            free(matches);
+            matches = NULL;
+            count = 0;
             old_text_eol = again;
             old_text = old_text_eol;
             old_len = sdslen(old_text_eol);
-            edc_edit_file_find_matches(content, old_text, old_len, &positions, &line_nums, &count);
+            if (!edc_file_scan_matches(job->safe_path, old_text, old_len, EDC_EDIT_MAX_MATCHES, &matches, &count,
+                                       error))
+                goto cleanup;
             if (count > 0)
             {
                 new_text_eol = edit_file_respell_eol(new_text, file_eol);
@@ -1072,65 +996,67 @@ static sds edc_tool_edit_file_io(struct fs_job *job, EdcError **error)
         goto cleanup;
     }
 
-    if (!edc_edit_file_select_matches(content, content_len, count, line_nums, positions, old_len, replace_all,
-                                      occurrence, line_hint, &selected, error))
+    if (!edc_edit_file_select_matches(path, matches, count, old_len, replace_all, occurrence, line_hint, &selected,
+                                      &selected_n, error))
         goto cleanup;
 
-    if (expected_replacements > 0 && utarray_len(selected) != (unsigned int)expected_replacements)
+    if (expected_replacements > 0 && selected_n != (size_t)expected_replacements)
     {
         edc_error_set(error, EDC_ERR_EXEC,
-                      "Error: expected %" PRId64 " replacements but would make %u.", expected_replacements,
-                      (unsigned)utarray_len(selected));
+                      "Error: expected %" PRId64 " replacements but would make %zu.", expected_replacements,
+                      selected_n);
         goto cleanup;
     }
 
-    sds new_content;
-    edc_edit_file_apply_replacements(content, content_len, old_text, old_len, new_text, positions, selected,
-                                     &new_content);
-
-    /* An edit must not change bytes it was not asked to change: a file that had a BOM still has
-     * one afterwards. sdscatsds copies its argument, so the old handle is released here. */
-    if (had_bom)
+    /* The spans to replace, in file order. Deleting text also drops the newline that ends it, so a
+     * deletion removes its line rather than leaving a blank one -- the behaviour this tool has
+     * always had, now expressed per span because the length differs by one in exactly that case. */
+    const size_t new_len = strlen(new_text);
+    struct edc_file_span *spans = (struct edc_file_span *)malloc(selected_n * sizeof(*spans));
+    if (!spans)
     {
-        sds with_bom = sdscatsds(sdsnewlen("\xEF\xBB\xBF", 3), new_content);
-        sdsfree(new_content);
-        new_content = with_bom;
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory planning the edit");
+        goto cleanup;
     }
-
-    if (!edc_file_write(safe_path, new_content, -1, error))
+    for (size_t i = 0; i < selected_n; i++)
     {
-        sdsfree(new_content);
-    }
-    else
-    {
-        /* Emit a diff for the TUI (lang=diff -> red/green rows). The first
-         * selected match's line number gives the hunk header position. */
-        int64_t first_line = 1;
-        if (selected && utarray_len(selected) > 0 && line_nums)
+        const struct edc_file_match *m = &matches[selected[i]];
+        spans[i].offset = m->offset;
+        spans[i].len = old_len;
+        if (new_len == 0)
         {
-            unsigned int idx = *(unsigned int *)utarray_eltptr(selected, 0);
-            if (idx < utarray_len(line_nums))
-                first_line = *(int64_t *)utarray_eltptr(line_nums, (unsigned)idx);
+            /* One byte past the match, to see whether a newline closes the line it was on. */
+            EdcError *peek_err = NULL;
+            sds after = edc_file_read_range(job->safe_path, m->offset + old_len, 1, &peek_err);
+            if (after)
+            {
+                if (sdslen(after) == 1 && after[0] == '\n')
+                    spans[i].len = old_len + 1;
+                sdsfree(after);
+            }
+            if (peek_err)
+                edc_error_free(peek_err);
         }
-        job->diff = edc_fs_unified_diff(path, old_text, new_text, first_line);
-        sdsfree(new_content);
+    }
+
+    bool wrote = edc_file_replace_spans_atomic(job->safe_path, spans, selected_n, new_text, new_len, 0, error);
+    free(spans);
+
+    if (wrote)
+    {
+        /* A diff for the TUI (lang=diff -> red/green rows), anchored at the first replaced line. */
+        job->diff = edc_fs_unified_diff(path, old_text, new_text, matches[selected[0]].line);
         result = sdscatprintf(sdsempty(), "Successfully edited %s", path);
     }
 
-cleanup:
-    if (content)
-        sdsfree(content);
+ cleanup:
+    free(matches);
+    free(selected);
     if (old_text_eol)
         sdsfree(old_text_eol);
     if (new_text_eol)
         sdsfree(new_text_eol);
     /* safe_path is owned by the job and freed by after_cb -- do not free it here. */
-    if (positions)
-        utarray_free(positions);
-    if (line_nums)
-        utarray_free(line_nums);
-    if (selected)
-        utarray_free(selected);
     return result;
 }
 
