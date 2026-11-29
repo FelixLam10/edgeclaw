@@ -472,6 +472,11 @@ static void test_read_pages_an_oversized_file(void)
     cJSON_AddStringToObject(edit, "new_text", "x");
     CHECK(run_tool(&h, "edit_file", edit), "the callback fired");
     CHECK(error_has("limit for an edit"), "edit_file still refuses an oversize file: %.160s", error_text());
+    /* And it must not hand the model to the shell: `sed`/`perl` also hold the whole file once the
+     * change spans lines, and a shell edit leaves no record of what was changed. */
+    CHECK(!error_has("exec_shell") && !error_has("sed"),
+          "the refusal does not suggest a shell edit: %.200s", error_text());
+    CHECK(error_has("write_file"), "it names the tool that CAN do it: %.200s", error_text());
 
     harness_down(&h);
 }

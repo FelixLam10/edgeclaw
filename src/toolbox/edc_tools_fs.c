@@ -1002,11 +1002,13 @@ static sds edc_tool_edit_file_io(struct fs_job *job, EdcError **error)
             if (size > EDC_READ_MAX_BYTES_TOTAL)
                 /* No paging here on purpose: old_text must be matched against the WHOLE file,
                  * so a partial read would silently miss (or hit the wrong) region. Refusing is
-                 * the honest answer. */
+                 * the honest answer. It must NOT suggest a shell edit: `sed`/`perl` also hold the
+                 * whole file when the change spans lines (the usual N/slurp form), and reaching for
+                 * the shell is the habit this tool exists to replace. */
                 edc_error_set(error, EDC_ERR_INVAL,
-                              "Error: '%s' is %zu bytes, over the %zu-byte limit for an edit. old_text has to "
-                              "be matched against the whole file, so this tool cannot work piecewise; use "
-                              "exec_shell (sed/perl) for a change this size.",
+                              "Error: '%s' is %zu bytes, over the %zu-byte limit for an edit. old_text is "
+                              "matched against the whole file, so this tool cannot work piecewise; a file "
+                              "this large needs write_file (a whole-file replace) instead.",
                               path ? path : "(file)", size, EDC_READ_MAX_BYTES_TOTAL);
             else
                 edc_error_set(error, EDC_ERR_FAILED, "%s", gerror->message);
