@@ -557,6 +557,86 @@ bool edc_file_scan_matches(const char *path, const char *needle, size_t needle_l
     return true;
 }
 
+bool edc_file_scan_lines(const char *path, edc_file_line_fn on_line, void *ctx, EdcError **error)
+{
+    const int fd = scan_open(path, error);
+    if (fd < 0)
+        return false;
+
+    char *chunk = (char *)malloc(EDC_SCAN_CHUNK);
+    if (!chunk)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory reading '%s'", path);
+        scan_close(fd);
+        return false;
+    }
+
+    /* The line being assembled. It grows only while no terminator has been seen, so its size is the
+     * longest line in the file -- not the file. */
+    sds line = sdsempty();
+    int64_t lineno = 0;
+    bool ok = false;
+    bool stopped = false;
+
+    for (;;)
+    {
+        uv_fs_t req;
+        uv_buf_t buf = uv_buf_init(chunk, (unsigned int)EDC_SCAN_CHUNK);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &buf, 1, -1, NULL);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            uv_fs_req_cleanup(&req);
+            goto done;
+        }
+        uv_fs_req_cleanup(&req);
+
+        size_t pos = 0;
+        while (pos < (size_t)got)
+        {
+            const char *nl = (const char *)memchr(chunk + pos, '\n', (size_t)got - pos);
+            if (!nl)
+            {
+                /* No terminator in what is left: carry it and wait for the next chunk. */
+                line = sdscatlen(line, chunk + pos, (size_t)got - pos);
+                break;
+            }
+
+            const size_t seg = (size_t)(nl - (chunk + pos));
+            line = sdscatlen(line, chunk + pos, seg);
+            lineno++;
+            if (on_line && !on_line(line, sdslen(line), lineno, ctx))
+            {
+                stopped = true;
+                ok = true;
+                goto done;
+            }
+            sdsclear(line);
+            pos += seg + 1;
+        }
+
+        if (got == 0)
+            break;
+    }
+
+    /* A last line with no terminator is still a line. */
+    if (sdslen(line) > 0)
+    {
+        lineno++;
+        if (on_line)
+            (void)on_line(line, sdslen(line), lineno, ctx);
+    }
+
+    ok = true;
+
+ done:
+    sdsfree(line);
+    free(chunk);
+    scan_close(fd);
+    (void)stopped;
+    return ok;
+}
+
 sds edc_file_read_range(const char *path, uint64_t offset, size_t cap, EdcError **error)
 {
     const int fd = scan_open(path, error);

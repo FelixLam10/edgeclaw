@@ -1049,6 +1049,144 @@ static void test_file_is_utf8(void)
     }
 }
 
+/* ── edc_file_scan_lines: the streaming line splitter ──────────────────────
+ *
+ * What a search rides on. The two failure modes worth pinning are a line split by the chunk
+ * boundary (silently dropped or split in two) and a last line with no terminator (silently lost) --
+ * both would make a search report fewer matches than the file has. */
+struct line_sink
+{
+    sds joined; /* "lineno:line\n" for every line seen */
+    size_t count;
+    size_t stop_after; /* 0 = never stop early */
+};
+
+static bool collect_line(const char *line, size_t len, int64_t lineno, void *ctx)
+{
+    struct line_sink *s = (struct line_sink *)ctx;
+    s->joined = sdscatprintf(s->joined, "%lld:", (long long)lineno);
+    s->joined = sdscatlen(s->joined, line, len);
+    s->joined = sdscat(s->joined, "\n");
+    s->count++;
+    return !(s->stop_after && s->count >= s->stop_after);
+}
+
+static void test_scan_lines(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "lines"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    /* Plain lines, and a last line with no terminator: it is still a line. */
+    snprintf(path, sizeof(path), "%s%cplain.txt", root, PATH_SEP);
+    if (write_window_fixture(path, "one\ntwo\nthree"))
+    {
+        struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 0};
+        error = NULL;
+        if (!edc_file_scan_lines(path, collect_line, &s, &error))
+            fail("scan_lines failed: %s", error ? error->message : "?");
+        else if (strcmp(s.joined, "1:one\n2:two\n3:three\n") != 0)
+            fail("lines = \"%s\", want 3 lines with three unterminated", s.joined);
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        sdsfree(s.joined);
+    }
+
+    /* An empty file has no lines at all -- not one empty line. */
+    snprintf(path, sizeof(path), "%s%cempty.txt", root, PATH_SEP);
+    if (write_window_fixture(path, ""))
+    {
+        struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 0};
+        error = NULL;
+        if (!edc_file_scan_lines(path, collect_line, &s, &error))
+            fail("scan_lines failed on an empty file: %s", error ? error->message : "?");
+        else if (s.count != 0)
+            fail("an empty file reported %zu line(s)", s.count);
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        sdsfree(s.joined);
+    }
+
+    /* A line straddling the 64 KiB chunk boundary must arrive as ONE line, not two and not zero. */
+    {
+        const size_t chunk = 64 * 1024;
+        sds body = sdsempty();
+        for (size_t i = 0; i < chunk - 10; i++)
+            body = sdscatlen(body, "a", 1);
+        body = sdscat(body, "STITCH\n");  /* starts 10 bytes before the boundary */
+        body = sdscat(body, "tail\n");
+        snprintf(path, sizeof(path), "%s%cseam.txt", root, PATH_SEP);
+        if (write_window_fixture(path, body))
+        {
+            struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 0};
+            error = NULL;
+            if (!edc_file_scan_lines(path, collect_line, &s, &error))
+                fail("scan_lines failed: %s", error ? error->message : "?");
+            else if (s.count != 2)
+                fail("a file of 2 lines reported %zu (a stitch across the chunk boundary failed)", s.count);
+            else if (!strstr(s.joined, "STITCH\n2:tail\n"))
+                fail("the stitched line was not delivered whole (one line, then the next): %.40s",
+                     s.joined + (sdslen(s.joined) > 60 ? sdslen(s.joined) - 60 : 0));
+            else
+                passed++;
+            if (error)
+                edc_error_free(error);
+            sdsfree(s.joined);
+        }
+        sdsfree(body);
+    }
+
+    /* Stopping early is a callback choice, not an error: the scan returns true. */
+    snprintf(path, sizeof(path), "%s%cstop.txt", root, PATH_SEP);
+    if (write_window_fixture(path, "a\nb\nc\nd\n"))
+    {
+        struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 2};
+        error = NULL;
+        if (!edc_file_scan_lines(path, collect_line, &s, &error))
+            fail("an early stop must not report a failure: %s", error ? error->message : "?");
+        else if (s.count != 2)
+            fail("early stop read %zu lines, want 2", s.count);
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        sdsfree(s.joined);
+    }
+
+    /* A directory and a missing file are errors. */
+    error = NULL;
+    if (edc_file_scan_lines(root, collect_line, NULL, &error))
+        fail("scanning a directory should fail");
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    error = NULL;
+    if (edc_file_scan_lines(path, collect_line, NULL, &error))
+        fail("scanning a missing file should fail");
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+}
+
 int main(void)
 {
     uv_loop_t loop;
@@ -1069,6 +1207,7 @@ int main(void)
     test_dir_foreach();
     test_read_line_window();
     test_scan_matches();
+    test_scan_lines();
     test_replace_ranges_atomic();
     test_file_is_utf8();
 

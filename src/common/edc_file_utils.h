@@ -68,6 +68,24 @@ struct edc_file_match
 bool edc_file_scan_matches(const char *path, const char *needle, size_t needle_len, size_t max_matches,
                            struct edc_file_match **out, size_t *out_count, EdcError **error);
 
+/* Receives one line, WITHOUT its terminator and WITHOUT stripping a trailing '\r' (that is the
+ * caller's business, since only the caller knows whether it cares). |len| is authoritative; |line|
+ * is also NUL-terminated for callers that want a C string, but a binary file's line can contain a
+ * NUL of its own, so |len| wins. |lineno| is 1-based. Return false to stop the scan.
+ *
+ * |line| is only valid for the duration of the call. */
+typedef bool (*edc_file_line_fn)(const char *line, size_t len, int64_t lineno, void *ctx);
+
+/* Feed every line of |path| to |on_line| in one sequential pass over 64 KiB chunks.
+ *
+ * One line at a time is buffered, so memory is O(the longest line) rather than O(the file) -- which
+ * is what lets a search cover a file of any size. A line split by a chunk boundary is joined before
+ * the callback sees it. A file whose last line has no terminator still reports that line, and an
+ * empty file reports nothing.
+ *
+ * Returns false only when the file could not be read; a callback that stops early is not an error. */
+bool edc_file_scan_lines(const char *path, edc_file_line_fn on_line, void *ctx, EdcError **error);
+
 /* Read at most |cap| bytes starting at |offset| (0-based). For a bounded context preview: reading
  * a whole file to quote 25 bytes around a match is what forced edit_file to hold it all. Returns
  * an empty sds at EOF, or NULL with |error| set. */
