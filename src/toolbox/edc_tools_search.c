@@ -349,16 +349,24 @@ static void grep_file(struct search_job *job, const char *full, struct edc_regex
     if (!read_ok)
         return; /* unreadable (permissions, raced deletion) is not an error of the search */
 
+    /* Counted before the binary verdict, which is where it always was: the file WAS read, and
+     * "N files read" is a report about I/O, not about how many were text. */
+    job->files_scanned++;
+
     if (s.binary)
     {
-        /* Undo this file's hits: it is not text, so none of them were real matches. */
+        /* Undo this file's hits: it is not text, so none of them were real matches. Note the empty
+         * case -- sdsrange(out, 0, -1) KEEPS everything, so a binary file found first in the walk
+         * used to leave its hits in the result. */
         if (job->out)
-            sdsrange(job->out, 0, (ssize_t)(s.out_before ? s.out_before - 1 : -1));
+        {
+            if (s.out_before == 0)
+                sdsclear(job->out);
+            else
+                sdsrange(job->out, 0, (ssize_t)(s.out_before - 1));
+        }
         job->matches = s.matches_before;
-        return;
     }
-
-    job->files_scanned++;
 }
 
 /* edc_dir_foreach's callback carries no "which directory am I in", so each level passes

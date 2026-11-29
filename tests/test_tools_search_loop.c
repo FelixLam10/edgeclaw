@@ -249,6 +249,63 @@ static void test_grep_reaches_a_file_over_8_mib(void)
     rmdir(root);
 }
 
+/* Binary detection has to cover the WHOLE file, and its hits have to be undone.
+ *
+ * The scan streams line by line, so the NUL check rides along instead of running over the whole
+ * buffer first. A file with a match before the NUL therefore matches FIRST and turns out to be
+ * binary afterwards -- so the caller must roll those hits back, or a file nobody could read as text
+ * reports matches from its first lines.
+ *
+ * Both halves are pinned here because test_search_matrix covers them too and is POSIX-only: this
+ * host can run these, so a regression is caught before the push rather than after it. */
+static void test_grep_binary_rolls_back_its_hits(void)
+{
+    TEST("grep: a NUL anywhere makes the file binary, and the hits it already found are undone");
+
+    char root[1024];
+    test_tmp_template(root, sizeof(root), "edc_search_bin");
+    if (!mkdtemp(root))
+    {
+        CHECK(false, "mkdtemp failed");
+        return;
+    }
+
+    /* "TODO before the nul" on line 1, then a NUL, then another match. Written byte-wise because
+     * the string helpers stop at the NUL. */
+    sds path = sdscatprintf(sdsempty(), "%s/late_nul.dat", root);
+    {
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL, "the fixture was created: %s", path);
+        if (f)
+        {
+            static const char body[] = "TODO before the nul\n\0" "TODO after the nul\n";
+            fwrite(body, 1, sizeof(body) - 1, f);
+            fclose(f);
+        }
+    }
+
+    struct harness h;
+    harness_up(&h, root);
+
+    cJSON *args = cJSON_CreateObject();
+    cJSON_AddStringToObject(args, "pattern", "TODO");
+    cJSON_AddStringToObject(args, "path", root);
+    CHECK(run_tool(&h, "grep", args), "the callback fired");
+    cJSON_Delete(args);
+
+    const char *text = g_result ? g_result : "";
+    CHECK(strstr(text, "TODO before the nul") == NULL, "no partial match is reported: %.200s", text);
+    CHECK(strstr(text, "TODO after the nul") == NULL, "and nothing past the NUL is invented");
+    CHECK(strstr(text, "no matches") != NULL, "the file is skipped as binary");
+    /* It WAS read, so the I/O count says so -- the report is about files opened, not about text. */
+    CHECK(strstr(text, "1 files read") != NULL, "and it counts as read: %.200s", text);
+
+    harness_down(&h);
+    remove(path);
+    sdsfree(path);
+    rmdir(root);
+}
+
 static void test_find_through_the_real_tool(void)
 {
     TEST("find on a real loop: lists files, runs on the pool");
@@ -419,6 +476,7 @@ int main(void)
     log_info("test_tools_search_loop: grep/find through the real toolbox");
     test_grep_through_the_real_tool();
     test_grep_reaches_a_file_over_8_mib();
+    test_grep_binary_rolls_back_its_hits();
     test_find_through_the_real_tool();
     test_grep_bad_input_does_not_crash();
     test_non_native_root_spelling_keeps_paths_relative();
