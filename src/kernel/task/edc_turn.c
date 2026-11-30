@@ -1,5 +1,5 @@
 #include "edc_turn.h"
-#include "edc_task.h"  /* edc_id_str() for log lines */
+#include "edc_task.h"
 #include "edc_state_store.h"
 #include "edc_token_estimate.h"
 #include "edc_datetime_utils.h"
@@ -7,29 +7,21 @@
 #include "edc_string_utils.h"
 #include "log.h"
 
-#include <inttypes.h> /* PRId64 / PRIu64 */
+#include <inttypes.h>
 #include <stdio.h>
 #include <time.h>
 
-/* A stable, session-unique identity for one message.
- *
- * Why an id at all: the storage key (task_id, turn_ord, msg_ord) is POSITIONAL -- it says
- * where a message sits, not which message it is, and it cannot be referenced from outside
- * (a recall, a citation, a "which message did that come from" audit). This adds the
- * identity. It lives INSIDE the message JSON so it travels with the message through every
- * copy and is written back unchanged after a restart -- a regenerated id would silently
- * break the store's upsert, which keys on it.
- *
- * Format: "m<unix_ms>_<seq>". Milliseconds + a per-process sequence, so two messages added
- * in the same millisecond still differ. Across restarts the milliseconds differ, which is
- * why the sequence can restart at 0. It is also sortable, which makes logs readable -- a
- * raw UUID would not be.
- *
- * NOT sent to the model: the request builder allowlists wire keys (see
- * kWireMessageKeys in edc_llm_actor.c) and drops anything else, so this field cannot leak
- * into an API payload. */
 static uint64_t g_msg_seq;
 
+/* A stable, session-unique identity for one message, of the form "m<unix_ms>_<seq>".
+ *
+ * The storage key (task_id, turn_ord, msg_ord) is POSITIONAL: it says where a message sits, not
+ * which message it is, and nothing outside can reference it. This id lives INSIDE the message JSON
+ * so it travels through every copy and is written back unchanged after a restart -- a regenerated
+ * id would break the store's upsert, which keys on it.
+ *
+ * NOT sent to the model: the request builder allowlists wire keys (kWireMessageKeys in
+ * edc_llm_actor.c), so the field cannot reach a payload. */
 static sds edc_message_new_id(void)
 {
     const uint64_t ms = (uint64_t)edc_datetime_now_ms();
@@ -62,19 +54,12 @@ bool edc_turn_add_message(struct edc_turn *turn, cJSON *msg)
     sdsfree(valid_utf8);
     cJSON_ReplaceItemInObject(msg, "content", valid_content);
 
-    /* A message carries its own timestamp and render preference, persisted with it --
-     * no parallel timestamps queue (which was lost on restart and needed indices aligned
-     * with messages). */
     if (!cJSON_HasObjectItem(msg, "ts"))
     {
         sds ts = edc_datetime_timestamp();
         cJSON_AddStringToObject(msg, "ts", ts ? ts : "");
         sdsfree(ts);
     }
-    /* Identity, assigned once at creation and never regenerated (see edc_message_new_id).
-     * Absent on messages restored from an older store, so it is a conditional add: a
-     * message that already has one keeps it, which is what keeps the store's upsert key
-     * stable across a restart. */
     if (!cJSON_HasObjectItem(msg, "id"))
     {
         sds id = edc_message_new_id();
@@ -84,10 +69,9 @@ bool edc_turn_add_message(struct edc_turn *turn, cJSON *msg)
     if (!cJSON_HasObjectItem(msg, "render"))
         cJSON_AddStringToObject(msg, "render", "plain");
 
-    /* The write. Position is msg_count: turns only ever grow at the tail, so this is the
-     * same msg_ord the store's unique index expects, and a replayed append overwrites
-     * instead of duplicating. The parent rows are created here because the FK chain has to
-     * exist before the message row can (see edc_state_ensure_turn). */
+    /* Position is msg_count: turns only grow at the tail, so this is the msg_ord the store's
+     * unique index expects and a replayed append overwrites instead of duplicating. The parent rows
+     * are created first, since the FK chain must exist before the message row can. */
     const int ord = turn->msg_count;
     const bool ok = edc_state_ensure_turn(turn->session_id, turn->group_id, turn->task_id,
                                           turn->turn_ord) &&
@@ -96,7 +80,6 @@ bool edc_turn_add_message(struct edc_turn *turn, cJSON *msg)
     if (ok)
     {
         turn->msg_count++;
-        /* Invariant from the header: neither watermark may exceed the message count. */
         if (turn->memo_prefix > turn->msg_count)
             turn->memo_prefix = turn->msg_count;
         if (turn->folded_prefix > turn->msg_count)
@@ -104,15 +87,12 @@ bool edc_turn_add_message(struct edc_turn *turn, cJSON *msg)
     }
     else
     {
-        /* Loud, and not fatal to the caller: the conversation would otherwise look fine
-         * while quietly missing a message, which is the failure this refactor must not
-         * introduce. */
         log_error("turn: message NOT persisted (task=%s turn=%d ord=%d) -- is the state "
                   "store open?",
                   edc_id_str(turn->task_id), turn->turn_ord, ord);
     }
 
-    cJSON_Delete(msg); /* the row owns the JSON now */
+    cJSON_Delete(msg);
     return ok;
 }
 
@@ -154,7 +134,6 @@ bool edc_turn_add_assistant_tool_call(struct edc_turn *turn, const char *call_id
     cJSON *msg = cJSON_CreateObject();
     cJSON_AddStringToObject(msg, "role", "assistant");
 
-    /* `arguments` is a STRING in the API, not an object. */
     char *args_s = args ? cJSON_PrintUnformatted(args) : NULL;
     cJSON *call = cJSON_CreateObject();
     cJSON_AddStringToObject(call, "id", call_id ? call_id : "");
@@ -170,8 +149,6 @@ bool edc_turn_add_assistant_tool_call(struct edc_turn *turn, const char *call_id
     cJSON_AddItemToArray(calls, call);
     cJSON_AddItemToObject(msg, "tool_calls", calls);
 
-    /* No "content": edc_turn_add_message fills it with "" (the API accepts an empty
-     * content next to tool_calls). */
     return edc_turn_add_message(turn, msg);
 }
 
@@ -221,9 +198,8 @@ cJSON *edc_turn_msgs(const struct edc_turn *turn, int from, int to)
     for (int i = 0; i < span.n; i++)
     {
         if (span.items[i])
-            cJSON_AddItemToArray(arr, span.items[i]); /* transfer ownership */
+            cJSON_AddItemToArray(arr, span.items[i]);
     }
-    /* What is left in the span is NULL slots (and the backing array). */
     free(span.items);
 
     if (cJSON_GetArraySize(arr) == 0)
@@ -251,9 +227,6 @@ sds edc_turn_render_message(const cJSON *msg)
     sds line = sdscatprintf(sdsempty(), "%s  %s: %s", (ts && ts[0]) ? ts : "?", role ? role : "?",
                             content ? content : "");
 
-    /* Assistant tool calls: name + arguments are knowledge the content alone lacks (a
-     * tool-call message has empty content), so the fold corpus and the extraction
-     * material keep them. */
     cJSON *calls = cJSON_GetObjectItem((cJSON *)msg, "tool_calls");
     if (calls && cJSON_IsArray(calls))
     {

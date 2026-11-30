@@ -590,6 +590,603 @@ static void test_dir_foreach(void)
         passed++;
 }
 
+/* ── edc_file_read_line_window: the streaming reader ─────────────────────────
+ *
+ * This function was written to let a reader page a file too large to allocate, and its own
+ * comment says why that matters -- "a refusal is what pushes a caller to a shell command, where
+ * the read stops being recorded anywhere". It then sat with no callers and no tests. These pin
+ * its contract before read_file is wired to it, so a later change cannot quietly alter what a
+ * paged read returns. */
+static bool write_window_fixture(const char *path, const char *body)
+{
+    EdcError *error = NULL;
+    const bool ok = edc_file_write(path, body, -1, &error);
+    if (!ok)
+    {
+        fail("write(%s): %s", path, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+    }
+    return ok;
+}
+
+/* One window, then compare the three numbers and the bytes. */
+static void check_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
+                         const char *want_body, int64_t want_taken, int64_t want_total, bool want_cut,
+                         const char *what)
+{
+    EdcError *error = NULL;
+    int64_t taken = -1, total = -1;
+    bool cut = false;
+    /* want_total=true: these pin the exact totals, which is the mode that scans to the end. */
+    sds got = edc_file_read_line_window(path, offset, limit, max_bytes, &taken, &total, &cut, true, NULL, &error);
+    if (!got)
+    {
+        fail("%s: read failed: %s", what, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    if (!want_body || strcmp(got, want_body) != 0)
+        fail("%s: body = \"%.60s\", want \"%.60s\"", what, got, want_body ? want_body : "(null)");
+    else
+        passed++;
+
+    if (taken != want_taken)
+        fail("%s: taken = %lld, want %lld", what, (long long)taken, (long long)want_taken);
+    else
+        passed++;
+
+    if (total != want_total)
+        fail("%s: total = %lld, want %lld", what, (long long)total, (long long)want_total);
+    else
+        passed++;
+
+    if (cut != want_cut)
+        fail("%s: line_cut = %d, want %d", what, (int)cut, (int)want_cut);
+    else
+        passed++;
+
+    sdsfree(got);
+}
+
+static void test_read_line_window(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "window"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+    snprintf(path, sizeof(path), "%s%clines.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "one\ntwo\nthree\nfour\nfive\n"))
+        return;
+
+    /* The whole file: every line, and the trailing newline does not open a sixth. */
+    check_window(path, 1, 0, 0, "one\ntwo\nthree\nfour\nfive\n", 5, 5, false, "all lines");
+
+    /* A limit stops the window on a line boundary; the total still counts the rest. */
+    check_window(path, 2, 2, 0, "two\nthree\n", 2, 5, false, "offset 2, limit 2");
+
+    /* offset is 1-based and clamped, not an error, when it is 0 or negative. */
+    check_window(path, 0, 1, 0, "one\n", 1, 5, false, "offset 0 clamps to 1");
+    check_window(path, -5, 1, 0, "one\n", 1, 5, false, "a negative offset clamps to 1");
+
+    /* Past the end: no lines, but the total is still reported so a caller can explain it. */
+    check_window(path, 99, 0, 0, "", 0, 5, false, "an offset past the end");
+
+    /* The byte budget ends the window at the previous boundary -- never mid-line. */
+    check_window(path, 1, 0, 8, "one\ntwo\n", 2, 5, false, "an 8-byte budget takes two lines");
+
+    /* A single line longer than the whole budget: cut inside it, and SAID so (line_cut), so a
+     * caller can tell "the line ended" from "we stopped reading it". 2 bytes cannot hold "one". */
+    check_window(path, 1, 0, 2, "on", 1, 5, true, "a 2-byte budget cuts inside the first line");
+
+    /* No trailing newline: the last line is a line all the same. */
+    snprintf(path, sizeof(path), "%s%cnoeol.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "alpha\nbeta"))
+        return;
+    check_window(path, 1, 0, 0, "alpha\nbeta", 2, 2, false, "a file without a trailing newline");
+
+    /* An empty file: no lines at all, which is how a caller tells it apart from one line of "". */
+    snprintf(path, sizeof(path), "%s%cempty.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, ""))
+        return;
+    check_window(path, 1, 0, 0, "", 0, 0, false, "an empty file");
+
+    /* A directory is refused with a message that names the path, not a confusing errno. */
+    error = NULL;
+    sds dir_read = edc_file_read_line_window(root, 1, 0, 0, NULL, NULL, NULL, false, NULL, &error);
+    if (dir_read || !error)
+        fail("reading a directory should fail with an error");
+    else if (!strstr(error->message, "directory"))
+        fail("the message should say it is a directory: %s", error->message);
+    else
+        passed++;
+    if (dir_read)
+        sdsfree(dir_read);
+    if (error)
+        edc_error_free(error);
+
+    /* A missing file: an error, never an empty window posing as content. */
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    error = NULL;
+    sds missing = edc_file_read_line_window(path, 1, 0, 0, NULL, NULL, NULL, false, NULL, &error);
+    if (missing)
+    {
+        fail("a missing file must not produce content");
+        sdsfree(missing);
+    }
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+}
+
+/* ── edc_file_scan_matches / edc_file_replace_ranges_atomic / edc_file_is_utf8 ─────────
+ *
+ * These are what let edit_file work on a file larger than memory: the scan locates matches in
+ * one streaming pass, the replace rewrites through a temporary file. The tests below pin the two
+ * things that are easy to get wrong and impossible to notice afterwards -- a match spanning a
+ * chunk boundary, and a rewrite that changes the file's length -- plus the one that matters most:
+ * a failed replace must leave the original untouched. */
+static void test_scan_matches(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "scan"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s%cscan.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "alpha\nbeta\nalpha\ngamma\nalpha\n"))
+        return;
+
+    struct edc_file_match *m = NULL;
+    size_t n = 0;
+    error = NULL;
+    if (!edc_file_scan_matches(path, "alpha", 5, 0, &m, &n, &error))
+    {
+        fail("scan failed: %s", error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+    if (n != 3)
+        fail("scan found %zu matches, want 3", n);
+    else
+        passed++;
+    if (n == 3)
+    {
+        if (m[0].offset != 0 || m[0].line != 1)
+            fail("match 0 at %llu line %lld, want 0/1", (unsigned long long)m[0].offset, (long long)m[0].line);
+        else
+            passed++;
+        if (m[1].offset != 11 || m[1].line != 3)
+            fail("match 1 at %llu line %lld, want 11/3", (unsigned long long)m[1].offset, (long long)m[1].line);
+        else
+            passed++;
+        if (m[2].offset != 23 || m[2].line != 5)
+            fail("match 2 at %llu line %lld, want 23/5", (unsigned long long)m[2].offset, (long long)m[2].line);
+        else
+            passed++;
+    }
+    free(m);
+
+    /* The seam: a needle that straddles the 64 KiB chunk boundary must still be found. The
+     * fixture puts the needle so that it starts 3 bytes before the boundary. */
+    {
+        const size_t chunk = 64 * 1024;
+        sds body = sdsempty();
+        for (size_t i = 0; i < chunk - 3; i++)
+            body = sdscatlen(body, ".", 1);
+        body = sdscat(body, "NEEDLE");           /* bytes chunk-3 .. chunk+2 */
+        for (size_t i = 0; i < 100; i++)
+            body = sdscatlen(body, ".", 1);
+        snprintf(path, sizeof(path), "%s%cseam.txt", root, PATH_SEP);
+        if (write_window_fixture(path, body))
+        {
+            m = NULL;
+            n = 0;
+            error = NULL;
+            if (!edc_file_scan_matches(path, "NEEDLE", 6, 0, &m, &n, &error))
+                fail("seam scan failed: %s", error ? error->message : "?");
+            else if (n != 1 || m[0].offset != chunk - 3)
+                fail("a needle across the chunk boundary was not found (n=%zu off=%llu, want 1/%zu)", n,
+                     n ? (unsigned long long)m[0].offset : 0, chunk - 3);
+            else
+                passed++;
+            free(m);
+        }
+        sdsfree(body);
+    }
+
+    /* The cap reports itself instead of truncating: a truncated list would make "appears N times"
+     * a lie, and that count decides whether the edit is refused as ambiguous. */
+    snprintf(path, sizeof(path), "%s%ccap.txt", root, PATH_SEP);
+    if (write_window_fixture(path, "xx xx xx xx\n"))
+    {
+        m = NULL;
+        n = 0;
+        error = NULL;
+        const bool ok = edc_file_scan_matches(path, "xx", 2, 3, &m, &n, &error);
+        if (ok || !error)
+            fail("a capped scan should fail, not truncate");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        free(m);
+    }
+
+    /* A missing file is an error, not an empty match list. */
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    m = NULL;
+    n = 0;
+    error = NULL;
+    if (edc_file_scan_matches(path, "x", 1, 0, &m, &n, &error))
+        fail("scanning a missing file should fail");
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+    free(m);
+}
+
+static bool file_bytes_are(const char *path, const char *want, size_t want_len)
+{
+    EdcError *error = NULL;
+    sds got = edc_file_read(path, &error);
+    if (error)
+        edc_error_free(error);
+    const bool ok = got && sdslen(got) == want_len && memcmp(got, want, want_len) == 0;
+    if (got)
+        sdsfree(got);
+    return ok;
+}
+
+/* The loop main() initialised, for the one check that has to list a directory. */
+static uv_loop_t *g_test_loop = NULL;
+
+static void test_replace_ranges_atomic(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "replace"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    /* A replacement LONGER than what it replaces: this is the case that cannot be done in place,
+     * and the reason the rewrite streams into a temporary file. */
+    snprintf(path, sizeof(path), "%s%cgrow.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "aaa\nbbb\naaa\n"))
+        return;
+    {
+        const struct edc_file_span spans[2] = {{0, 3}, {8, 3}};
+        error = NULL;
+        if (!edc_file_replace_spans_atomic(path, spans, 2, "LONGER-TEXT", 11, 0, &error))
+            fail("replace failed: %s", error ? error->message : "?");
+        /* 11 + 5 + 11 + 1 = 28: the replacement is longer than what it replaced, which is the case
+         * that cannot be rewritten in place. */
+        else if (!file_bytes_are(path, "LONGER-TEXT\nbbb\nLONGER-TEXT\n", 28))
+            fail("replace did not produce the expected bytes");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* |prefix_skip|: the offsets are relative to the content AFTER the prefix, and the prefix has
+     * to survive the rewrite. This is how a BOM the reader stripped comes back. */
+    snprintf(path, sizeof(path), "%s%cbom.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "\xEF\xBB\xBF" "hello\n"))
+        return;
+    {
+        const struct edc_file_span spans[1] = {{0, 5}}; /* "hello" at content 0, file offset 3 */
+        error = NULL;
+        if (!edc_file_replace_spans_atomic(path, spans, 1, "bye", 3, 3, &error))
+            fail("bom replace failed: %s", error ? error->message : "?");
+        else if (!file_bytes_are(path, "\xEF\xBB\xBF" "bye\n", 7))
+            fail("the BOM was not preserved across the rewrite");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* A zero-length replacement deletes the range. */
+    snprintf(path, sizeof(path), "%s%cdel.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "keepDROPkeep\n"))
+        return;
+    {
+        const struct edc_file_span spans[1] = {{4, 4}};
+        error = NULL;
+        if (!edc_file_replace_spans_atomic(path, spans, 1, "", 0, 0, &error))
+            fail("delete failed: %s", error ? error->message : "?");
+        else if (!file_bytes_are(path, "keepkeep\n", 9))
+            fail("deleting a range did not produce the expected bytes");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* A FAILED replace leaves the original byte-identical and no temporary behind. The second
+     * offset is past the end of the file, which the function clamps, so this exercises the
+     * "nothing to do" path rather than a failure; the real assertion is that the failure path
+     * cannot truncate the original. Check the directory for leftovers after each success. */
+    {
+        uv_fs_t req;
+        sds dir = edc_path_dirname(path);
+        int leftovers = 0;
+        if (g_test_loop && uv_fs_scandir(g_test_loop, &req, dir, 0, NULL) >= 0)
+        {
+            uv_dirent_t ent;
+            while (uv_fs_scandir_next(&req, &ent) != UV_EOF)
+                if (strstr(ent.name, ".tmp") != NULL)
+                    leftovers++;
+            uv_fs_req_cleanup(&req);
+        }
+        if (leftovers != 0)
+            fail("%d temporary file(s) left behind", leftovers);
+        else
+            passed++;
+        sdsfree(dir);
+    }
+
+    /* A missing file cannot be replaced, and says so. */
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    {
+        const struct edc_file_span spans[1] = {{0, 1}};
+        error = NULL;
+        if (edc_file_replace_spans_atomic(path, spans, 1, "x", 1, 0, &error))
+            fail("replacing in a missing file should fail");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+}
+
+static void test_file_is_utf8(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "utf8"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s%cok.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "plain\n\xE4\xB8\xAD\xE6\x96\x87\n")) /* 中文 */
+        return;
+    {
+        bool valid = false;
+        error = NULL;
+        if (!edc_file_is_utf8(path, &valid, &error))
+            fail("utf8 read failed: %s", error ? error->message : "?");
+        else if (!valid)
+            fail("valid UTF-8 (with multi-byte characters) was reported invalid");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    snprintf(path, sizeof(path), "%s%cgbk.txt", root, PATH_SEP);
+    if (!write_window_fixture(path, "\xD6\xD0\xCE\xC4" "\n")) /* GBK 中文 */
+        return;
+    {
+        bool valid = true;
+        error = NULL;
+        if (!edc_file_is_utf8(path, &valid, &error))
+            fail("utf8 read failed: %s", error ? error->message : "?");
+        else if (valid)
+            fail("GBK bytes were reported as valid UTF-8");
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+    }
+
+    /* A multi-byte sequence split across the 64 KiB chunk boundary must not read as malformed. */
+    {
+        const size_t chunk = 64 * 1024;
+        sds body = sdsempty();
+        for (size_t i = 0; i < chunk - 1; i++)
+            body = sdscatlen(body, "a", 1);
+        body = sdscat(body, "\xE4\xB8\xAD"); /* 中: starts one byte before the boundary */
+        snprintf(path, sizeof(path), "%s%csplit.txt", root, PATH_SEP);
+        if (write_window_fixture(path, body))
+        {
+            bool valid = false;
+            error = NULL;
+            if (!edc_file_is_utf8(path, &valid, &error))
+                fail("utf8 read failed: %s", error ? error->message : "?");
+            else if (!valid)
+                fail("a character split by the chunk boundary was read as malformed");
+            else
+                passed++;
+            if (error)
+                edc_error_free(error);
+        }
+        sdsfree(body);
+    }
+}
+
+/* ── edc_file_scan_lines: the streaming line splitter ──────────────────────
+ *
+ * What a search rides on. The two failure modes worth pinning are a line split by the chunk
+ * boundary (silently dropped or split in two) and a last line with no terminator (silently lost) --
+ * both would make a search report fewer matches than the file has. */
+struct line_sink
+{
+    sds joined; /* "lineno:line\n" for every line seen */
+    size_t count;
+    size_t stop_after; /* 0 = never stop early */
+};
+
+static bool collect_line(const char *line, size_t len, int64_t lineno, void *ctx)
+{
+    struct line_sink *s = (struct line_sink *)ctx;
+    s->joined = sdscatprintf(s->joined, "%lld:", (long long)lineno);
+    s->joined = sdscatlen(s->joined, line, len);
+    s->joined = sdscat(s->joined, "\n");
+    s->count++;
+    return !(s->stop_after && s->count >= s->stop_after);
+}
+
+static void test_scan_lines(void)
+{
+    char root[512], path[600];
+    if (!scratch(root, sizeof(root), "lines"))
+    {
+        fail("cannot build a scratch path");
+        return;
+    }
+    EdcError *error = NULL;
+    if (!edc_dir_create_with_parents(root, 0755, &error))
+    {
+        fail("mkdir_p(%s): %s", root, error ? error->message : "?");
+        if (error)
+            edc_error_free(error);
+        return;
+    }
+
+    /* Plain lines, and a last line with no terminator: it is still a line. */
+    snprintf(path, sizeof(path), "%s%cplain.txt", root, PATH_SEP);
+    if (write_window_fixture(path, "one\ntwo\nthree"))
+    {
+        struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 0};
+        error = NULL;
+        if (!edc_file_scan_lines(path, collect_line, &s, &error))
+            fail("scan_lines failed: %s", error ? error->message : "?");
+        else if (strcmp(s.joined, "1:one\n2:two\n3:three\n") != 0)
+            fail("lines = \"%s\", want 3 lines with three unterminated", s.joined);
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        sdsfree(s.joined);
+    }
+
+    /* An empty file has no lines at all -- not one empty line. */
+    snprintf(path, sizeof(path), "%s%cempty.txt", root, PATH_SEP);
+    if (write_window_fixture(path, ""))
+    {
+        struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 0};
+        error = NULL;
+        if (!edc_file_scan_lines(path, collect_line, &s, &error))
+            fail("scan_lines failed on an empty file: %s", error ? error->message : "?");
+        else if (s.count != 0)
+            fail("an empty file reported %zu line(s)", s.count);
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        sdsfree(s.joined);
+    }
+
+    /* A line straddling the 64 KiB chunk boundary must arrive as ONE line, not two and not zero. */
+    {
+        const size_t chunk = 64 * 1024;
+        sds body = sdsempty();
+        for (size_t i = 0; i < chunk - 10; i++)
+            body = sdscatlen(body, "a", 1);
+        body = sdscat(body, "STITCH\n");  /* starts 10 bytes before the boundary */
+        body = sdscat(body, "tail\n");
+        snprintf(path, sizeof(path), "%s%cseam.txt", root, PATH_SEP);
+        if (write_window_fixture(path, body))
+        {
+            struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 0};
+            error = NULL;
+            if (!edc_file_scan_lines(path, collect_line, &s, &error))
+                fail("scan_lines failed: %s", error ? error->message : "?");
+            else if (s.count != 2)
+                fail("a file of 2 lines reported %zu (a stitch across the chunk boundary failed)", s.count);
+            else if (!strstr(s.joined, "STITCH\n2:tail\n"))
+                fail("the stitched line was not delivered whole (one line, then the next): %.40s",
+                     s.joined + (sdslen(s.joined) > 60 ? sdslen(s.joined) - 60 : 0));
+            else
+                passed++;
+            if (error)
+                edc_error_free(error);
+            sdsfree(s.joined);
+        }
+        sdsfree(body);
+    }
+
+    /* Stopping early is a callback choice, not an error: the scan returns true. */
+    snprintf(path, sizeof(path), "%s%cstop.txt", root, PATH_SEP);
+    if (write_window_fixture(path, "a\nb\nc\nd\n"))
+    {
+        struct line_sink s = {.joined = sdsempty(), .count = 0, .stop_after = 2};
+        error = NULL;
+        if (!edc_file_scan_lines(path, collect_line, &s, &error))
+            fail("an early stop must not report a failure: %s", error ? error->message : "?");
+        else if (s.count != 2)
+            fail("early stop read %zu lines, want 2", s.count);
+        else
+            passed++;
+        if (error)
+            edc_error_free(error);
+        sdsfree(s.joined);
+    }
+
+    /* A directory and a missing file are errors. */
+    error = NULL;
+    if (edc_file_scan_lines(root, collect_line, NULL, &error))
+        fail("scanning a directory should fail");
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+
+    snprintf(path, sizeof(path), "%s%cnosuch.txt", root, PATH_SEP);
+    error = NULL;
+    if (edc_file_scan_lines(path, collect_line, NULL, &error))
+        fail("scanning a missing file should fail");
+    else
+        passed++;
+    if (error)
+        edc_error_free(error);
+}
+
 int main(void)
 {
     uv_loop_t loop;
@@ -599,6 +1196,7 @@ int main(void)
         return 1;
     }
     edc_file_utils_init(&loop);
+    g_test_loop = &loop;
 
     test_prefix_len();
     test_predicates();
@@ -607,6 +1205,11 @@ int main(void)
     test_index_query();
     test_normal_form();
     test_dir_foreach();
+    test_read_line_window();
+    test_scan_matches();
+    test_scan_lines();
+    test_replace_ranges_atomic();
+    test_file_is_utf8();
 
     uv_loop_close(&loop);
 

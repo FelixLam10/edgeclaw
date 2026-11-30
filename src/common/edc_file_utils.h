@@ -4,6 +4,7 @@
 #include "edc_error.h"
 #include "sds.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <uv.h>
@@ -18,6 +19,105 @@ sds edc_file_read(const char *path, EdcError **error);
  * when it could be determined, refused calls included. */
 sds edc_file_read_capped(const char *path, size_t max_bytes, size_t *out_size, EdcError **error);
 bool edc_file_write(const char *path, const char *content, ssize_t len, EdcError **error);
+
+/* Read lines [|offset|, |offset| + |limit|) from |path| without holding the file in memory.
+ *
+ * The counterpart of edc_file_read_capped() for a file too big to allocate: the window is the
+ * only thing that costs memory. That is what lets a reader page a file of any size instead of
+ * refusing it -- a refusal is what pushes a caller to a shell command, where the read stops
+ * being recorded anywhere.
+ *
+ * |offset| is 1-based (clamped to 1). |limit| <= 0 means "no line ceiling", still bounded by
+ * |max_bytes|. The window is cut
+ *   - at a line boundary when the NEXT whole line would pass |max_bytes|, or
+ *   - inside the first line when that single line alone exceeds |max_bytes|, which is reported
+ *     through |out_line_cut| so the caller can say so rather than pretend the line ended there.
+ *
+ * One sequential pass. |out_taken| (optional) receives the number of lines the window holds,
+ * which the caller cannot always recover from the bytes (a cut line, a file ending without a
+ * newline). A trailing newline does not open an extra line; an empty file has 0 lines.
+ *
+ * |want_total| decides whether the pass reaches the end of the file:
+ *   - true: it counts every line, so |out_total| is exact -- and reading a 10 GB file costs a
+ *     10 GB scan, which is the price of being able to say "of N";
+ *   - false: it stops as soon as the window is complete, so a page costs one window plus at most
+ *     one chunk. |out_total| is then -1 unless the file ended inside the window, and |out_at_eof|
+ *     says which. This is what a pager wants: "more lines follow" is answerable without knowing
+ *     how many.
+ * Returns the window's bytes (caller frees), or NULL with |error| set. */
+sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
+                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, bool want_total,
+                              bool *out_at_eof, EdcError **error);
+
+/* One occurrence of a needle, as the streaming scanner reports it. */
+struct edc_file_match
+{
+    uint64_t offset; /* 0-based byte offset of the first byte */
+    int64_t line;    /* 1-based line the match starts on */
+};
+
+/* Find every non-overlapping occurrence of |needle| in |path|, leftmost first, in one sequential
+ * pass over 64 KiB chunks -- the same seam trick as edc_file_read_line_window(): the bytes at a
+ * chunk boundary are re-examined from the previous chunk's tail, so a needle spanning one is still
+ * found. Memory is O(matches), never O(file).
+ *
+ * |max_matches| caps the collection (0 = no cap); hitting it is reported as a failure rather than
+ * a silent truncation, because a truncated list would make "appears N times" a lie. |needle_len|
+ * 0 matches nothing, which keeps a caller's empty needle from scanning forever.
+ * |*out| is malloc'd and freed with free(); |*out_count| counts it. */
+bool edc_file_scan_matches(const char *path, const char *needle, size_t needle_len, size_t max_matches,
+                           struct edc_file_match **out, size_t *out_count, EdcError **error);
+
+/* Receives one line, WITHOUT its terminator and WITHOUT stripping a trailing '\r' (that is the
+ * caller's business, since only the caller knows whether it cares). |len| is authoritative; |line|
+ * is also NUL-terminated for callers that want a C string, but a binary file's line can contain a
+ * NUL of its own, so |len| wins. |lineno| is 1-based. Return false to stop the scan.
+ *
+ * |line| is only valid for the duration of the call. */
+typedef bool (*edc_file_line_fn)(const char *line, size_t len, int64_t lineno, void *ctx);
+
+/* Feed every line of |path| to |on_line| in one sequential pass over 64 KiB chunks.
+ *
+ * One line at a time is buffered, so memory is O(the longest line) rather than O(the file) -- which
+ * is what lets a search cover a file of any size. A line split by a chunk boundary is joined before
+ * the callback sees it. A file whose last line has no terminator still reports that line, and an
+ * empty file reports nothing.
+ *
+ * Returns false only when the file could not be read; a callback that stops early is not an error. */
+bool edc_file_scan_lines(const char *path, edc_file_line_fn on_line, void *ctx, EdcError **error);
+
+/* Read at most |cap| bytes starting at |offset| (0-based). For a bounded context preview: reading
+ * a whole file to quote 25 bytes around a match is what forced edit_file to hold it all. Returns
+ * an empty sds at EOF, or NULL with |error| set. */
+sds edc_file_read_range(const char *path, uint64_t offset, size_t cap, EdcError **error);
+
+/* A region to replace, in bytes, relative to the content the caller matched against. */
+struct edc_file_span
+{
+    uint64_t offset;
+    uint64_t len;
+};
+
+/* Replace each span with |replacement|, atomically.
+ *
+ * |spans| must be sorted and non-overlapping. Their lengths may differ: an editor that deletes a
+ * match and the newline after it needs one byte more than the match itself.
+ *
+ * The work streams into a temporary file beside the original, which is then renamed over it, so:
+ *   - memory is O(1) in the file's size, whatever the replacement's length;
+ *   - the original is never truncated in place -- an error or a crash mid-way leaves it exactly as
+ *     it was (the temporary is removed), where in-place rewriting left half a file.
+ *
+ * |prefix_skip| is how many leading bytes of the file the spans do NOT cover, copied through
+ * verbatim. The temporary sits in the same directory so the rename stays inside one filesystem, and
+ * it takes the original's mode. */
+bool edc_file_replace_spans_atomic(const char *path, const struct edc_file_span *spans, size_t n,
+                                   const char *replacement, size_t replacement_len, uint64_t prefix_skip,
+                                   EdcError **error);
+
+/* TRUE when every byte of |path| is part of a well-formed UTF-8 sequence, checked in one streaming
+ * pass. |*out_valid| is set whenever the file could be read; the return value reports the read. */
+bool edc_file_is_utf8(const char *path, bool *out_valid, EdcError **error);
 
 /* Restrict |path| to its owner: 0700 for a directory, 0600 for a regular file.
  *

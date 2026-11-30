@@ -2,6 +2,7 @@
 #include "edc_path_guard.h"
 #include "edc_compat.h"
 #include "edc_path.h"
+#include "edc_utf8.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -119,6 +120,786 @@ sds edc_file_read_capped(const char *path, size_t max_bytes, size_t *out_size, E
         return NULL;
     }
     return edc_file_read(path, error);
+}
+
+/* The chunk size for the streaming read. Large enough that a big file costs one syscall per 64 KiB
+ * rather than one per line, small enough that the transient buffer is nothing next to the window. */
+#define EDC_READ_CHUNK ((size_t)64 * 1024)
+
+sds edc_file_read_line_window(const char *path, int64_t offset, int64_t limit, size_t max_bytes,
+                              int64_t *out_taken, int64_t *out_total, bool *out_line_cut, bool want_total,
+                              bool *out_at_eof, EdcError **error)
+{
+    if (out_taken)
+        *out_taken = 0;
+    if (out_total)
+        *out_total = 0;
+    if (out_line_cut)
+        *out_line_cut = false;
+    if (out_at_eof)
+        *out_at_eof = false;
+    if (offset < 1)
+        offset = 1;
+    if (limit <= 0)
+        limit = INT64_MAX;
+    if (max_bytes == 0)
+        max_bytes = (size_t)-1;
+
+    /* Reject a directory here, as edc_file_read_capped() does: opening one succeeds on POSIX and
+     * the failure would then surface as a read error with a confusing errno. */
+    uv_fs_t stat_req;
+    if (uv_fs_stat(g_file_loop, &stat_req, path, NULL) < 0)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "stat '%s' failed: %s", path, uv_strerror((int)stat_req.result));
+        uv_fs_req_cleanup(&stat_req);
+        return NULL;
+    }
+    const bool is_dir = (stat_req.statbuf.st_mode & S_IFDIR) != 0;
+    /* Kept to tell "the window happened to end at the file's end" from "there is more": the bytes
+     * consumed so far against this size answers it without reading one byte further. */
+    const uint64_t file_size = (uint64_t)stat_req.statbuf.st_size;
+    uv_fs_req_cleanup(&stat_req);
+    if (is_dir)
+    {
+        edc_error_set(error, EDC_ERR_INVAL, "'%s' is a directory", path);
+        return NULL;
+    }
+
+    uv_fs_t req;
+    const int fd = (int)uv_fs_open(g_file_loop, &req, path, O_RDONLY, 0, NULL);
+    uv_fs_req_cleanup(&req);
+    if (fd < 0)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "open '%s' failed: %s", path, uv_strerror(fd));
+        return NULL;
+    }
+
+    sds window = sdsempty();   /* the bytes returned */
+    sds line = sdsempty();     /* the line being assembled, never longer than max_bytes */
+    char *chunk = (char *)malloc(EDC_READ_CHUNK);
+    int64_t lineno = 1;        /* the line the next byte belongs to */
+    int64_t taken = 0;         /* complete lines in |window| */
+    bool line_capped = false;  /* this line already exceeds max_bytes; stop buffering it */
+    bool closed = false;       /* the window took what it can */
+    bool cut = false;
+    bool failed = false;
+    bool at_eof = false;       /* the read loop reached the end of the file */
+    uint64_t consumed = 0;     /* bytes handed over by the reader so far */
+
+    if (!chunk)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory buffering a read of '%s'", path);
+        sdsfree(window);
+        sdsfree(line);
+        uv_fs_close(g_file_loop, &req, fd, NULL);
+        uv_fs_req_cleanup(&req);
+        return NULL;
+    }
+
+    for (;;)
+    {
+        /* The window is complete. Without a total to count there is nothing left to read: this is
+         * what keeps a page of a huge file O(window) instead of O(file). */
+        if (closed && !want_total)
+            break;
+
+        uv_buf_t buf = uv_buf_init(chunk, (unsigned int)EDC_READ_CHUNK);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &buf, 1, -1, NULL);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            uv_fs_req_cleanup(&req);
+            failed = true;
+            break;
+        }
+        uv_fs_req_cleanup(&req);
+        if (got == 0)
+        {
+            at_eof = true;
+            break;
+        }
+        consumed += (uint64_t)got;
+
+        for (ssize_t i = 0; i < got; i++)
+        {
+            const char b = chunk[i];
+
+            if (!closed && lineno >= offset)
+            {
+                if (sdslen(line) < max_bytes)
+                    line = sdscatlen(line, &b, 1);
+                else
+                    line_capped = true; /* keep scanning, but stop growing */
+            }
+
+            if (b != '\n')
+                continue;
+
+            /* A line ended: decide what it does to the window, then start the next one. */
+            const size_t line_len = sdslen(line);
+            if (!closed && lineno >= offset)
+            {
+                if (taken == 0)
+                {
+                    /* The first line is always taken; if it alone is over the budget it is cut
+                     * here and the window is closed on it. */
+                    window = sdscatsds(window, line);
+                    taken = 1;
+                    if (line_capped)
+                    {
+                        cut = true;
+                        closed = true;
+                    }
+                }
+                else if (line_capped || sdslen(window) + line_len > max_bytes)
+                {
+                    closed = true; /* the budget ends the window at the PREVIOUS boundary */
+                }
+                else
+                {
+                    window = sdscatsds(window, line);
+                    taken++;
+                }
+                if (!closed && taken >= limit)
+                    closed = true;
+            }
+            sdsclear(line);
+            line_capped = false;
+            lineno++;
+        }
+    }
+
+    /* The last line has no newline: it is a line all the same, and needs the same decision. */
+    if (!failed && !closed && sdslen(line) > 0 && lineno >= offset)
+    {
+        const size_t line_len = sdslen(line);
+        if (taken == 0)
+        {
+            window = sdscatsds(window, line);
+            taken = 1;
+            if (line_capped)
+            {
+                cut = true;
+                closed = true;
+            }
+        }
+        else if (!line_capped && sdslen(window) + line_len <= max_bytes)
+        {
+            window = sdscatsds(window, line);
+            taken++;
+        }
+        lineno++;
+    }
+
+    uv_fs_close(g_file_loop, &req, fd, NULL);
+    uv_fs_req_cleanup(&req);
+    sdsfree(line);
+    free(chunk);
+
+    if (failed)
+    {
+        sdsfree(window);
+        return NULL;
+    }
+
+    /* The chunk we closed in was read whole, so "consumed == the file's size" means the window ends
+     * at the end of the file: the count is then exact even though the pass stopped early. That keeps
+     * "of N" for every file small enough to fit the window, and costs nothing. */
+    if (!at_eof && consumed >= file_size)
+        at_eof = true;
+
+    if (out_taken)
+        *out_taken = taken;
+    if (out_total)
+        /* -1 = "stopped early, the count is unknown", which is not the same as 0 lines. */
+        *out_total = at_eof ? lineno - 1 : -1;
+    if (out_line_cut)
+        *out_line_cut = cut;
+    if (out_at_eof)
+        *out_at_eof = at_eof;
+    return window;
+}
+
+/* ── Streaming search, and an atomic rewrite that uses it ───────────────────
+ *
+ * edit_file used to read the whole file: old_text can sit anywhere, so a windowed read was not
+ * enough, and the only guard was a byte ceiling that refused large files. These functions replace
+ * that with two streaming passes -- locate the matches, then rewrite -- so the file's size stops
+ * being a limit and its bytes are never held at once. */
+
+#define EDC_SCAN_CHUNK ((size_t)64 * 1024)
+
+/* Open for a streaming reader, refusing a directory with a message that says so rather than a
+ * confusing errno (the same treatment edc_file_read_line_window gives it). */
+static int scan_open(const char *path, EdcError **error)
+{
+    uv_fs_t stat_req;
+    if (uv_fs_stat(g_file_loop, &stat_req, path, NULL) < 0)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "stat '%s' failed: %s", path, uv_strerror((int)stat_req.result));
+        uv_fs_req_cleanup(&stat_req);
+        return -1;
+    }
+    const bool is_dir = (stat_req.statbuf.st_mode & S_IFDIR) != 0;
+    uv_fs_req_cleanup(&stat_req);
+    if (is_dir)
+    {
+        edc_error_set(error, EDC_ERR_INVAL, "'%s' is a directory", path);
+        return -1;
+    }
+
+    uv_fs_t req;
+    const int fd = (int)uv_fs_open(g_file_loop, &req, path, O_RDONLY, 0, NULL);
+    uv_fs_req_cleanup(&req);
+    if (fd < 0)
+        edc_error_set(error, EDC_ERR_FAILED, "open '%s' failed: %s", path, uv_strerror(fd));
+    return fd;
+}
+
+static void scan_close(int fd)
+{
+    uv_fs_t req;
+    uv_fs_close(g_file_loop, &req, fd, NULL);
+    uv_fs_req_cleanup(&req);
+}
+
+/* The last path component. Only used to name a temporary file beside the original, so a path with
+ * no separator (a relative name in the cwd) answers the whole string. */
+static sds path_leaf(const char *path)
+{
+    if (!path)
+        return sdsempty();
+#ifdef _WIN32
+    const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    const char *last = slash > bslash ? slash : bslash;
+#else
+    const char *last = strrchr(path, '/');
+#endif
+    return sdsnew(last ? last + 1 : path);
+}
+
+/* Write all of |data|, tolerating a short write. */
+static bool write_all(int fd, const char *data, size_t len, const char *path, EdcError **error)
+{
+    size_t off = 0;
+    while (off < len)
+    {
+        uv_fs_t req;
+        uv_buf_t iov = uv_buf_init((char *)(data + off), (unsigned int)(len - off));
+        const ssize_t wrote = uv_fs_write(g_file_loop, &req, fd, &iov, 1, -1, NULL);
+        uv_fs_req_cleanup(&req);
+        if (wrote <= 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "write failed for '%s': %s", path,
+                          uv_strerror((int)wrote));
+            return false;
+        }
+        off += (size_t)wrote;
+    }
+    return true;
+}
+
+/* Copy [from, to) of |fd_in| to the current position of |fd_out|, a chunk at a time. */
+static bool copy_range(int fd_in, int fd_out, uint64_t from, uint64_t to, char *buf, size_t buf_len,
+                       const char *path, EdcError **error)
+{
+    while (from < to)
+    {
+        const uint64_t left = to - from;
+        const size_t want = left > buf_len ? buf_len : (size_t)left;
+        uv_fs_t req;
+        uv_buf_t iov = uv_buf_init(buf, (unsigned int)want);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd_in, &iov, 1, (int64_t)from, NULL);
+        uv_fs_req_cleanup(&req);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            return false;
+        }
+        if (got == 0)
+            break; /* the file shrank under us: stop rather than loop */
+        if (!write_all(fd_out, buf, (size_t)got, path, error))
+            return false;
+        from += (uint64_t)got;
+    }
+    return true;
+}
+
+bool edc_file_scan_matches(const char *path, const char *needle, size_t needle_len, size_t max_matches,
+                           struct edc_file_match **out, size_t *out_count, EdcError **error)
+{
+    if (out)
+        *out = NULL;
+    if (out_count)
+        *out_count = 0;
+
+    /* An empty needle matches at every position and would never advance. */
+    if (needle_len == 0)
+        return true;
+
+    const int fd = scan_open(path, error);
+    if (fd < 0)
+        return false;
+
+    const size_t keep = needle_len - 1;
+    char *chunk = (char *)malloc(EDC_SCAN_CHUNK + keep);
+    if (!chunk)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory scanning '%s'", path);
+        scan_close(fd);
+        return false;
+    }
+
+    size_t count = 0, cap = 0;
+    struct edc_file_match *matches = NULL;
+    bool ok = false;
+
+    size_t carry = 0;         /* bytes kept from the previous chunk, at the front of |chunk| */
+    uint64_t base = 0;        /* file offset of chunk[carry] */
+    uint64_t next_search = 0; /* file offset the scan resumes from, so matches never overlap */
+    int64_t line = 1;         /* line the next uncounted byte belongs to */
+    uint64_t counted = 0;     /* file offset up to which newlines have been counted */
+
+    for (;;)
+    {
+        uv_fs_t req;
+        uv_buf_t buf = uv_buf_init(chunk + carry, (unsigned int)EDC_SCAN_CHUNK);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &buf, 1, -1, NULL);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            uv_fs_req_cleanup(&req);
+            goto done;
+        }
+        uv_fs_req_cleanup(&req);
+
+        const size_t total = carry + (size_t)got;
+
+        size_t pos = (next_search > base) ? (size_t)(next_search - base) : 0;
+        while (pos + needle_len <= total)
+        {
+            if (memcmp(chunk + pos, needle, needle_len) != 0)
+            {
+                pos++;
+                continue;
+            }
+
+            const uint64_t at = base + pos;
+
+            /* Count newlines up to the match, forward only. Bytes before this chunk were counted
+             * by the pass that held them. */
+            if (counted < base)
+                counted = base;
+            while (counted < at)
+            {
+                if (chunk[counted - base] == '\n')
+                    line++;
+                counted++;
+            }
+
+            if (max_matches && count >= max_matches)
+            {
+                edc_error_set(error, EDC_ERR_INVAL,
+                              "'%s' contains more than %zu occurrences of old_text; give more context, or "
+                              "change them file by file.",
+                              path, max_matches);
+                goto done;
+            }
+            if (count == cap)
+            {
+                const size_t next_cap = cap ? cap * 2 : 64;
+                struct edc_file_match *bigger =
+                    (struct edc_file_match *)realloc(matches, next_cap * sizeof(*matches));
+                if (!bigger)
+                {
+                    edc_error_set(error, EDC_ERR_FAILED, "out of memory scanning '%s'", path);
+                    goto done;
+                }
+                matches = bigger;
+                cap = next_cap;
+            }
+            matches[count].offset = at;
+            matches[count].line = line;
+            count++;
+
+            pos += needle_len;
+            next_search = at + needle_len;
+        }
+
+        if (got == 0)
+            break;
+
+        /* Keep the tail a needle could straddle, so a match spanning two chunks is still found. */
+        const size_t have = total < keep ? total : keep;
+        if (have > 0)
+            memmove(chunk, chunk + total - have, have);
+        carry = have;
+        base += total - have;
+    }
+
+    ok = true;
+
+ done:
+    scan_close(fd);
+    free(chunk);
+    if (!ok)
+    {
+        free(matches);
+        return false;
+    }
+    if (out)
+        *out = matches;
+    else
+        free(matches);
+    if (out_count)
+        *out_count = count;
+    return true;
+}
+
+bool edc_file_scan_lines(const char *path, edc_file_line_fn on_line, void *ctx, EdcError **error)
+{
+    const int fd = scan_open(path, error);
+    if (fd < 0)
+        return false;
+
+    char *chunk = (char *)malloc(EDC_SCAN_CHUNK);
+    if (!chunk)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory reading '%s'", path);
+        scan_close(fd);
+        return false;
+    }
+
+    /* The line being assembled. It grows only while no terminator has been seen, so its size is the
+     * longest line in the file -- not the file. */
+    sds line = sdsempty();
+    int64_t lineno = 0;
+    bool ok = false;
+    bool stopped = false;
+
+    for (;;)
+    {
+        uv_fs_t req;
+        uv_buf_t buf = uv_buf_init(chunk, (unsigned int)EDC_SCAN_CHUNK);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &buf, 1, -1, NULL);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            uv_fs_req_cleanup(&req);
+            goto done;
+        }
+        uv_fs_req_cleanup(&req);
+
+        size_t pos = 0;
+        while (pos < (size_t)got)
+        {
+            const char *nl = (const char *)memchr(chunk + pos, '\n', (size_t)got - pos);
+            if (!nl)
+            {
+                /* No terminator in what is left: carry it and wait for the next chunk. */
+                line = sdscatlen(line, chunk + pos, (size_t)got - pos);
+                break;
+            }
+
+            const size_t seg = (size_t)(nl - (chunk + pos));
+            line = sdscatlen(line, chunk + pos, seg);
+            lineno++;
+            if (on_line && !on_line(line, sdslen(line), lineno, ctx))
+            {
+                stopped = true;
+                ok = true;
+                goto done;
+            }
+            sdsclear(line);
+            pos += seg + 1;
+        }
+
+        if (got == 0)
+            break;
+    }
+
+    /* A last line with no terminator is still a line. */
+    if (sdslen(line) > 0)
+    {
+        lineno++;
+        if (on_line)
+            (void)on_line(line, sdslen(line), lineno, ctx);
+    }
+
+    ok = true;
+
+ done:
+    sdsfree(line);
+    free(chunk);
+    scan_close(fd);
+    (void)stopped;
+    return ok;
+}
+
+sds edc_file_read_range(const char *path, uint64_t offset, size_t cap, EdcError **error)
+{
+    const int fd = scan_open(path, error);
+    if (fd < 0)
+        return NULL;
+
+    sds out = sdsempty();
+    if (cap > 0)
+    {
+        char *buf = (char *)malloc(cap);
+        if (!buf)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "out of memory reading '%s'", path);
+            sdsfree(out);
+            scan_close(fd);
+            return NULL;
+        }
+        uv_fs_t req;
+        uv_buf_t iov = uv_buf_init(buf, (unsigned int)cap);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &iov, 1, (int64_t)offset, NULL);
+        uv_fs_req_cleanup(&req);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            free(buf);
+            sdsfree(out);
+            scan_close(fd);
+            return NULL;
+        }
+        if (got > 0)
+            out = sdscatlen(out, buf, (size_t)got);
+        free(buf);
+    }
+    scan_close(fd);
+    return out;
+}
+
+bool edc_file_is_utf8(const char *path, bool *out_valid, EdcError **error)
+{
+    if (out_valid)
+        *out_valid = true;
+
+    const int fd = scan_open(path, error);
+    if (fd < 0)
+        return false;
+
+    char *chunk = (char *)malloc(EDC_SCAN_CHUNK + 4);
+    if (!chunk)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory reading '%s'", path);
+        scan_close(fd);
+        return false;
+    }
+
+    bool ok = false;
+    bool valid = true;
+    size_t carry = 0;
+    for (;;)
+    {
+        uv_fs_t req;
+        uv_buf_t buf = uv_buf_init(chunk + carry, (unsigned int)EDC_SCAN_CHUNK);
+        const ssize_t got = uv_fs_read(g_file_loop, &req, fd, &buf, 1, -1, NULL);
+        if (got < 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "read '%s' failed: %s", path, uv_strerror((int)got));
+            uv_fs_req_cleanup(&req);
+            goto done;
+        }
+        uv_fs_req_cleanup(&req);
+
+        const size_t total = carry + (size_t)got;
+        size_t i = 0;
+        while (i < total)
+        {
+            const size_t n = edc_utf8_seq_len((const unsigned char *)chunk + i, total - i);
+            if (n == 0)
+            {
+                /* Either a sequence split by the chunk boundary (wait for more, unless this IS the
+                 * end of the file) or genuinely malformed bytes. Malformed content is an ANSWER, not
+                 * a read failure -- conflating the two made this report "could not read" for a GBK
+                 * file, which is exactly the case the caller needs to tell apart. */
+                if (got > 0 && total - i < 4)
+                    break;
+                valid = false;
+                break;
+            }
+            i += n;
+        }
+        if (!valid)
+            break;
+
+        if (got == 0)
+        {
+            if (i < total)
+                valid = false; /* dangling bytes at EOF */
+            break;
+        }
+
+        carry = total - i;
+        if (carry > 0)
+            memmove(chunk, chunk + i, carry);
+    }
+
+    ok = true;
+
+ done:
+    scan_close(fd);
+    free(chunk);
+    if (ok && out_valid)
+        *out_valid = valid;
+    return ok;
+}
+
+bool edc_file_replace_spans_atomic(const char *path, const struct edc_file_span *spans, size_t n,
+                                   const char *replacement, size_t replacement_len, uint64_t prefix_skip,
+                                   EdcError **error)
+{
+    uv_fs_t req;
+
+    /* Size and mode from one stat: the size bounds the final copy, the mode is carried over so the
+     * replacement does not silently loosen or tighten permissions. */
+    uv_fs_t stat_req;
+    if (uv_fs_stat(g_file_loop, &stat_req, path, NULL) != 0)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "stat '%s' failed: %s", path, uv_strerror((int)stat_req.result));
+        uv_fs_req_cleanup(&stat_req);
+        return false;
+    }
+    const uint64_t file_size = (uint64_t)stat_req.statbuf.st_size;
+    const int orig_mode = stat_req.statbuf.st_mode & 07777;
+    uv_fs_req_cleanup(&stat_req);
+
+    /* |offsets| are relative to the content WITHOUT the prefix (edit_file reads through the BOM
+     * stripper, so its offsets are BOM-less); the file itself starts |prefix_skip| bytes in. */
+    const uint64_t content_len = file_size > prefix_skip ? file_size - prefix_skip : 0;
+
+    sds dir = edc_path_dirname(path);
+    sds base = path_leaf(path);
+    if (!dir || !base)
+    {
+        if (dir)
+            sdsfree(dir);
+        if (base)
+            sdsfree(base);
+        edc_error_set(error, EDC_ERR_FAILED, "cannot split '%s' for a temporary file", path);
+        return false;
+    }
+
+    /* Beside the original, so the rename stays inside one filesystem and is therefore atomic. */
+    sds tmp = sdsempty();
+    int fd_out = -1;
+    {
+        static unsigned seq = 0;
+        for (int attempt = 0; attempt < 100 && fd_out < 0; attempt++)
+        {
+            sdsclear(tmp);
+            tmp = sdscatprintf(tmp, "%s%c.%s.%llx%u.tmp", dir, PATH_SEP, base,
+                               (unsigned long long)uv_hrtime(), seq++);
+            uv_fs_t open_req;
+            fd_out = (int)uv_fs_open(g_file_loop, &open_req, tmp,
+                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600, NULL);
+            uv_fs_req_cleanup(&open_req);
+        }
+    }
+    sdsfree(dir);
+    sdsfree(base);
+
+    if (fd_out < 0)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "cannot create a temporary file beside '%s'", path);
+        sdsfree(tmp);
+        return false;
+    }
+
+    const int fd_in = scan_open(path, error);
+    if (fd_in < 0)
+    {
+        scan_close(fd_out);
+        uv_fs_t un;
+        uv_fs_unlink(g_file_loop, &un, tmp, NULL);
+        uv_fs_req_cleanup(&un);
+        sdsfree(tmp);
+        return false;
+    }
+
+    bool ok = false;
+    char *buf = (char *)malloc(EDC_SCAN_CHUNK);
+    if (!buf)
+    {
+        edc_error_set(error, EDC_ERR_FAILED, "out of memory rewriting '%s'", path);
+        goto close_both;
+    }
+
+    /* The prefix the offsets are not relative to (a BOM the caller stripped). */
+    if (prefix_skip > 0 && !copy_range(fd_in, fd_out, 0, prefix_skip, buf, EDC_SCAN_CHUNK, path, error))
+        goto free_buf;
+
+    /* Walk the file once: plain copies between the ranges, the replacement at each range. Reading
+     * by absolute offset is what makes this simple -- the read position tracks the ORIGINAL while
+     * the write position does not, which is why a longer replacement cannot be written in place. */
+    {
+        uint64_t prev = 0; /* content-space offset up to which the file has been emitted */
+        for (size_t i = 0; i < n; i++)
+        {
+            const uint64_t start = spans[i].offset > content_len ? content_len : spans[i].offset;
+            uint64_t end = start + spans[i].len;
+            if (end > content_len)
+                end = content_len;
+            if (start < prev)
+                continue; /* overlapping or unsorted: skip rather than corrupt */
+            if (!copy_range(fd_in, fd_out, prev + prefix_skip, start + prefix_skip, buf, EDC_SCAN_CHUNK, path,
+                            error))
+                goto free_buf;
+            if (replacement_len > 0 && !write_all(fd_out, replacement, replacement_len, path, error))
+                goto free_buf;
+            prev = end;
+        }
+        if (!copy_range(fd_in, fd_out, prev + prefix_skip, file_size, buf, EDC_SCAN_CHUNK, path, error))
+            goto free_buf;
+    }
+
+    ok = true;
+
+ free_buf:
+    free(buf);
+ close_both:
+    scan_close(fd_in);
+    scan_close(fd_out);
+
+    if (ok)
+    {
+        /* Flush before the rename: a crash must not leave the new name pointing at unwritten
+         * blocks. Reopened because a read-only handle is not enough on every platform. */
+        uv_fs_t sync_req;
+        const int sync_fd = (int)uv_fs_open(g_file_loop, &sync_req, tmp, O_RDWR, 0, NULL);
+        uv_fs_req_cleanup(&sync_req);
+        if (sync_fd >= 0)
+        {
+            uv_fs_fsync(g_file_loop, &sync_req, sync_fd, NULL);
+            uv_fs_req_cleanup(&sync_req);
+            uv_fs_chmod(g_file_loop, &sync_req, tmp, orig_mode, NULL);
+            uv_fs_req_cleanup(&sync_req);
+            scan_close(sync_fd);
+        }
+
+        const int renamed = uv_fs_rename(g_file_loop, &sync_req, tmp, path, NULL);
+        if (renamed != 0)
+        {
+            edc_error_set(error, EDC_ERR_FAILED, "cannot replace '%s': %s", path, uv_strerror(renamed));
+            ok = false;
+        }
+        uv_fs_req_cleanup(&sync_req);
+    }
+
+    if (!ok)
+    {
+        /* The original was never touched; the temporary is litter. */
+        uv_fs_t un;
+        uv_fs_unlink(g_file_loop, &un, tmp, NULL);
+        uv_fs_req_cleanup(&un);
+    }
+    sdsfree(tmp);
+    return ok;
 }
 
 bool edc_file_write(const char *path, const char *content, ssize_t len, EdcError **error)

@@ -421,37 +421,75 @@ static void test_read_line_and_byte_budgets(void)
     harness_down(&h);
 }
 
-static void test_read_refuses_an_oversized_file(void)
+/* A file bigger than the old 8 MiB whole-file ceiling must PAGE, not be refused.
+ *
+ * The refusal was the worst kind of message: it named the one workaround that leaves no record
+ * of the read (exec_shell with sed/head/tail), which is what docs/limitations.md describes from
+ * the other side. read_file streams now, so the file's size is not a limit -- only the 64 KiB
+ * per-reply window is. */
+static void test_read_pages_an_oversized_file(void)
 {
-    TEST("read_file: over the 8 MiB single-read limit it refuses AND names a next step");
+    TEST("read_file: a file over the old 8 MiB ceiling pages instead of refusing");
     struct harness h;
     harness_up(&h);
 
-    /* 8 MiB + 1: the ceiling is on ONE read, so the answer is "page it with exec_shell",
-     * not a 9 MiB allocation. */
-    const char *path = ws_path("r/huge.bin");
+    /* 8 MiB + 1 of many short lines: past the old ceiling, and line-structured so the window can
+     * end on a boundary. Each line is "line N\n" sized, so the totals below are exact. */
+    const char *path = ws_path("r/huge.log");
     {
         sds body = sdsnewlen("", 0);
-        for (int i = 0; i < (8 * 1024 * 1024 + 1); i++)
-            body = sdscatlen(body, "z", 1);
+        for (int i = 0; i < 600000; i++)
+            body = sdscatprintf(body, "%06d a line of filler text\n", i);
+        CHECK(sdslen(body) > (size_t)(8 * 1024 * 1024), "the fixture really is over 8 MiB (%zu bytes)",
+              sdslen(body));
         CHECK(write_bytes(path, body, sdslen(body)), "the fixture was written");
         sdsfree(body);
     }
 
+    /* First window: no error, the same head marker the in-memory path emits. The TOTAL is
+     * deliberately absent: this file is 18 MB, so counting its lines would mean reading all of it
+     * to fill one page, which is the cost the paging exists to avoid. Files that fit the window
+     * still report "of N" -- they are read to the end anyway. */
     CHECK(run_tool(&h, "read_file", args_path(path)), "the callback fired");
-    CHECK(g_error != NULL, "it is an error");
-    CHECK(error_has("over the"), "the error states the size: %.120s", error_text());
-    CHECK(error_has("exec_shell"), "and hands the model a way forward: %.160s", error_text());
-    CHECK(g_result == NULL, "no partial content is handed back");
+    CHECK(g_error == NULL, "a file this size is readable now (got: %.160s)", error_text());
+    CHECK(g_result != NULL, "content came back");
+    CHECK(result_has("[lines 1-2000]"), "the head marker names the window alone: %.80s", result_text());
+    CHECK(!result_has("of 600000"), "and claims no total, because finding it would mean a full scan");
+    CHECK(result_has("000000 a line of filler text"), "including the first line");
+    CHECK(result_has("more lines follow"), "and how to continue");
 
-    /* The same ceiling, from edit_file's side: it must refuse rather than edit half a file
-     * (old_text has to be matched against the WHOLE file). */
+    /* Continuation: offset reaches the middle of a file the old code could not open at all. */
     cJSON *args = args_path(path);
-    cJSON_AddStringToObject(args, "old_text", "z");
-    cJSON_AddStringToObject(args, "new_text", "y");
-    CHECK(run_tool(&h, "edit_file", args), "the callback fired");
-    CHECK(error_has("limit for an edit"), "edit_file refuses an oversize file: %.160s", error_text());
-    CHECK(error_has("sed"), "and suggests exec_shell/sed: %.200s", error_text());
+    cJSON_AddNumberToObject(args, "offset", 500000);
+    CHECK(run_tool(&h, "read_file", args), "the callback fired");
+    CHECK(g_error == NULL, "the offset continues (got: %.120s)", error_text());
+    CHECK(result_has("499999 a line of filler text"), "from exactly the requested line: %.90s", result_text());
+
+    /* edit_file has no size ceiling either: the matches are located in one streaming pass and the
+     * rewrite streams through a temporary file, so an 18 MB file is edited like a small one. It used
+     * to refuse here, and the refusal pointed at `sed`/`perl` -- which hold the whole file themselves
+     * as soon as the change spans lines. */
+    cJSON *edit = args_path(path);
+    cJSON_AddStringToObject(edit, "old_text", "000000 a line");
+    cJSON_AddStringToObject(edit, "new_text", "EDITED");
+    CHECK(run_tool(&h, "edit_file", edit), "the callback fired");
+    CHECK(g_error == NULL, "an oversize file is editable now (got: %.200s)", error_text());
+    CHECK(result_has("Successfully edited"), "and the result says so: %.80s", result_text());
+
+    /* Read one line back: the edit landed, and nothing else in the file moved. Line 1 must now read
+     * "EDITED of filler text", and the last line must still be intact -- a rewrite that lost its tail
+     * (or wrote the wrong region) would show up here. */
+    CHECK(run_tool(&h, "read_file", args_path(path)), "the callback fired");
+    CHECK(result_has("000000: EDITED of filler text") || result_has("EDITED of filler text"),
+          "line 1 now reads EDITED: %.80s", result_text());
+    CHECK(result_has("000001 a line of filler text"), "line 2 is untouched: %.80s", result_text());
+    CHECK(!result_has("000000 a line"), "the replaced text is gone");
+
+    cJSON *tail = args_path(path);
+    cJSON_AddNumberToObject(tail, "offset", 599999);
+    CHECK(run_tool(&h, "read_file", tail), "the callback fired");
+    CHECK(result_has("599998 a line of filler text"),
+          "the tail of an 18 MB file survived the rewrite: %.90s", result_text());
 
     harness_down(&h);
 }
@@ -843,6 +881,82 @@ static void test_edit_preserves_untouched_bytes(void)
     harness_down(&h);
 }
 
+/* A model writes LF; a file checked out with CRLF holds CRLF. Byte-for-byte matching therefore
+ * missed on every multi-line old_text -- which is what taught the model that this tool is
+ * unreliable and sent it to `sed -i`. The retry converts ONLY the needle: the file must keep its
+ * own ending, and the replacement must not introduce the other one. */
+static void test_edit_matches_across_line_endings(void)
+{
+    TEST("edit_file: an LF needle matches a CRLF file, and the file stays CRLF");
+    struct harness h;
+    harness_up(&h);
+
+    const char *crlf = ws_path("e/crlf.txt");
+    CHECK(write_lit(crlf, "alpha\r\nbeta\r\ngamma\r\ndelta\r\n"), "the CRLF fixture was written");
+
+    /* Single line: no conversion is involved, so this must behave exactly as before. */
+    CHECK(run_tool(&h, "edit_file", edit_args(crlf, "alpha", "ALPHA", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a single-line edit on a CRLF file works (got: %s)", error_text());
+    CHECK(file_is(crlf, "ALPHA\r\nbeta\r\ngamma\r\ndelta\r\n"), "and nothing else moved");
+
+    /* Multi-line, LF needle against a CRLF file: the retry is what makes this match. */
+    CHECK(run_tool(&h, "edit_file", edit_args(crlf, "beta\ngamma", "BETA\nGAMMA", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a multi-line LF needle matches the CRLF file (got: %s)", error_text());
+    CHECK(file_is(crlf, "ALPHA\r\nBETA\r\nGAMMA\r\ndelta\r\n"),
+          "and the replacement took the FILE's ending, so the file is not left mixed");
+
+    /* The other direction: a CRLF needle against an LF file. */
+    TEST("edit_file: a CRLF needle matches an LF file, and writes LF back");
+    const char *lf = ws_path("e/lf.txt");
+    CHECK(write_lit(lf, "one\ntwo\nthree\n"), "the LF fixture was written");
+    CHECK(run_tool(&h, "edit_file", edit_args(lf, "two\r\nthree", "TWO\r\nTHREE", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a multi-line CRLF needle matches the LF file (got: %s)", error_text());
+    CHECK(file_is(lf, "one\nTWO\nTHREE\n"), "and the file keeps LF throughout");
+
+    /* A needle that genuinely is not there still misses: the retry must not invent a match. */
+    CHECK(run_tool(&h, "edit_file", edit_args(lf, "nosuch\nthing", "x", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(error_has("old_text not found"), "a real miss is still reported as one: %.80s", error_text());
+    CHECK(file_is(lf, "one\nTWO\nTHREE\n"), "and the file is untouched");
+
+    harness_down(&h);
+}
+
+/* An edit re-encodes the whole file from what it read plus new_text, which arrived as UTF-8. In a
+ * GBK or UTF-16 file the untouched bytes keep their encoding while the replaced region becomes
+ * UTF-8 -- a file that is both mixed and undecodable, with nothing in the result looking wrong.
+ * Refusing is the only honest answer, and it has to happen before anything is written. */
+static void test_edit_refuses_non_utf8(void)
+{
+    TEST("edit_file: a file whose bytes are not UTF-8 is refused, never half-converted");
+    struct harness h;
+    harness_up(&h);
+
+    /* GBK for 中文 is D6 D0 CE C4. D6 is a valid 2-byte lead, but D0 is not a continuation byte,
+     * so this is not UTF-8 -- and it is exactly what a file written on a Chinese Windows looks
+     * like. */
+    const char *gbk = ws_path("e/gbk.txt");
+    CHECK(write_bytes(gbk, "\xD6\xD0\xCE\xC4\nhello\n", 11), "the GBK fixture was written");
+    CHECK(run_tool(&h, "edit_file", edit_args(gbk, "hello", "HELLO", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(error_has("not valid UTF-8"), "it is refused with a reason: %.160s", error_text());
+    CHECK(file_is(gbk, "\xD6\xD0\xCE\xC4\nhello\n"), "and the file is byte-identical afterwards");
+
+    /* The same edit on a valid UTF-8 file with multi-byte characters still works: the check must
+     * not turn into a refusal of anything non-ASCII. */
+    const char *utf8 = ws_path("e/utf8.txt");
+    CHECK(write_lit(utf8, "中文\nhello\n"), "the UTF-8 fixture was written");
+    CHECK(run_tool(&h, "edit_file", edit_args(utf8, "hello", "HELLO", NULL, NULL, NULL, NULL)),
+          "the callback fired");
+    CHECK(g_error == NULL, "a UTF-8 file with non-ASCII text is editable (got: %.160s)", error_text());
+    CHECK(file_is(utf8, "中文\nHELLO\n"), "and the multi-byte text survives untouched");
+
+    harness_down(&h);
+}
+
 /* edit_file emits a unified diff so the TUI can paint added/removed rows. Verify
  * the generated text has the hunk structure tree-sitter-diff highlights. */
 static void test_edit_diff_text(void)
@@ -881,7 +995,7 @@ int main(void)
     test_read_whole_file_has_no_marker();
     test_read_window_marker_and_continuation();
     test_read_line_and_byte_budgets();
-    test_read_refuses_an_oversized_file();
+    test_read_pages_an_oversized_file();
     test_read_missing_file_is_an_error();
     test_list_dir_one_level();
     test_edit_single_match();
@@ -894,6 +1008,8 @@ int main(void)
     test_edit_create_convention();
     test_edit_argument_validation();
     test_edit_preserves_untouched_bytes();
+    test_edit_matches_across_line_endings();
+    test_edit_refuses_non_utf8();
     test_edit_diff_text();
 
     log_info("");

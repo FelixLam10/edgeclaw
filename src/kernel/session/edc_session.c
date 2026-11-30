@@ -17,7 +17,7 @@
 #include "sds.h"
 #include "utlist_fix.h"
 #include <errno.h>
-#include <inttypes.h> /* PRId64 */
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,12 +36,14 @@ const char *edc_session_get_workdir(struct edc_session *session)
     return session->workdir;
 }
 
+/* A relative |workdir| resolves against the process cwd here; callers wanting another anchor
+ * pre-resolve with edc_session_resolve_workdir. The directory is granted read+write in the sandbox
+ * BEFORE it is stored, same as the launch directory, or tool execution there would be denied. */
 bool edc_session_set_workdir(struct edc_session *session, const char *workdir, EdcError **error)
 {
     if (!session)
         return false;
 
-    /* NULL/empty unbinds: back to the launch directory. */
     if (!workdir || !workdir[0])
     {
         if (session->workdir)
@@ -52,15 +54,10 @@ bool edc_session_set_workdir(struct edc_session *session, const char *workdir, E
         return true;
     }
 
-    /* A relative |workdir| resolves against the process cwd here (callers that
-     * want a different anchor pre-resolve with edc_session_resolve_workdir). */
     sds resolved = edc_session_resolve_workdir(NULL, workdir, error);
     if (!resolved)
         return false;
 
-    /* The bound directory must be writable inside the sandbox, same as the
-     * launch directory: grant it before storing it, so tool execution there
-     * cannot be denied by path validation or the kernel sandbox. */
     edc_config_add_sandbox_rw(session->config, resolved);
 
     if (session->workdir)
@@ -72,6 +69,9 @@ bool edc_session_set_workdir(struct edc_session *session, const char *workdir, E
     return true;
 }
 
+/* Absolute as-is; a leading "~" expands to home; any other relative path anchors at |base| (or the
+ * process cwd). Returns the normal form: no trailing separator, no mixed ones, so everything
+ * downstream sees one spelling of the same directory. */
 sds edc_session_resolve_workdir(const char *base, const char *workdir, EdcError **error)
 {
     if (!workdir || !workdir[0])
@@ -81,9 +81,6 @@ sds edc_session_resolve_workdir(const char *base, const char *workdir, EdcError 
         return NULL;
     }
 
-    /* Absolute paths are used as-is; a leading "~" expands to the home
-     * directory; any other relative path is anchored at |base| (a session's
-     * current working directory), or the process cwd when none. */
     sds candidate;
     if (workdir[0] == '~' && (workdir[1] == '/' || workdir[1] == '\0'))
     {
@@ -129,30 +126,27 @@ sds edc_session_resolve_workdir(const char *base, const char *workdir, EdcError 
         return NULL;
     }
 
-    /* Normal form at the boundary: everything downstream (the tools' path anchoring,
-     * the sandbox lists, the prompt) then sees one spelling of the same directory --
-     * no trailing separator, no mixed ones. */
     sds out = edc_path_norm(resolved);
     free(resolved);
     sdsfree(candidate);
     return out ? out : sdsnew(".");
 }
 
+/* The storing variant of edc_id_str(): that one returns a rotating buffer, so it cannot be kept.
+ * Same spelling -- one representation, no prefix. */
 sds edc_session_dir_name(int64_t session_id)
 {
-    /* An sds copy of the id's text form. edc_id_str() returns a rotating buffer, so it
-     * cannot be stored; this is the storing variant, and it spells the id exactly the same
-     * way -- one representation, no prefix. */
     return sdscatprintf(sdsempty(), "%" PRId64, session_id);
 }
 
+/* An explicitly requested working directory is a PRECONDITION, not a hint: if it cannot be
+ * resolved to an existing directory, creation fails rather than silently binding the launch dir. */
 struct edc_session *edc_session_new_with_workdir(struct edc_config *config, int64_t session_id, const char *name,
                                                  const char *workdir)
 {
     struct edc_session *session = g_new0(struct edc_session, 1);
     session->session_id = session_id;
     {
-        /* The name falls back to the id, rendered the one way an id is rendered. */
         session->name = sdsnew(name && strlen(name) > 0 ? name : edc_id_str(session_id));
     }
     session->created_at = (uint64_t)edc_datetime_now();
@@ -170,9 +164,6 @@ struct edc_session *edc_session_new_with_workdir(struct edc_config *config, int6
 
     if (workdir && workdir[0])
     {
-        /* An explicitly requested working directory is a precondition, not a
-         * hint: if it cannot be resolved to an existing directory, fail the
-         * creation rather than silently falling back to the launch directory. */
         EdcError *error = NULL;
         if (!edc_session_set_workdir(session, workdir, &error))
         {
@@ -187,14 +178,13 @@ struct edc_session *edc_session_new_with_workdir(struct edc_config *config, int6
     return session;
 }
 
+/* Groups and the tasks they own belong to the session: freeing them here releases every session's
+ * tree, not just the one the scheduler happened to be bound to. */
 void edc_session_free(struct edc_session *session)
 {
     if (!session)
         return;
 
-    /* Groups (and the tasks they own) belong to the session now — free them
-     * here so every session's groups are released, not just the one the
-     * scheduler happened to be bound to. */
     struct edc_task_group *group, *gtmp;
     DL_FOREACH_SAFE(session->groups, group, gtmp)
     {
@@ -213,7 +203,6 @@ void edc_session_free(struct edc_session *session)
 
 size_t edc_session_get_message_count(struct edc_session *session)
 {
-    /* Messages belong to turns: sum every turn's message count (in-flight active_turn included). */
     if (!session)
         return 0;
     size_t n = 0;
@@ -236,18 +225,13 @@ size_t edc_session_get_message_count(struct edc_session *session)
     return n;
 }
 
-/* ══════════════════════════════════════════════════════════════
-   Task/Group management
-   ══════════════════════════════════════════════════════════════ */
-
+/* Owner back-pointer: when a task finishes in a background session, the scheduler writes the
+ * turn, notice and persist back to THAT session. Core keeps no "current session" to fall back on,
+ * so this pointer is the only source of ownership. */
 void edc_session_add_group(struct edc_session *session, struct edc_task_group *group)
 {
     if (!session || !group)
         return;
-    /* Owner back-pointer: when a task finishes in a background session, the
-     * scheduler uses it to write the turn/notice/persist back to THAT session.
-     * Core has no "current session" copy to fall back on, so this pointer is the
-     * only source of ownership. */
     group->session = session;
     DL_APPEND(session->groups, group);
 }
@@ -273,7 +257,6 @@ struct edc_task_group *edc_session_find_group(struct edc_session *session, int64
     return NULL;
 }
 
-/* Container of system tasks; see edc_session.h (the only core-side read of kind). */
 struct edc_task_group *edc_session_find_system_group(struct edc_session *session)
 {
     if (!session)
@@ -301,8 +284,6 @@ struct edc_task *edc_session_find_task(struct edc_session *session, int64_t task
     return NULL;
 }
 
-/* ── system task: carries ownerless / session-level messages ─ */
-
 void edc_session_set_active_task(struct edc_session *session, struct edc_task *task)
 {
     if (!session)
@@ -320,13 +301,7 @@ sds edc_session_status_text(struct edc_session *session, bool is_current, const 
     if (!session)
         return sdsnew("[session] no session");
 
-    /* Tally groups and per-state tasks. */
     int group_count = 0, orphan_count = 0, task_count = 0;
-    /* The histogram buckets by DISPLAY NAME: /task status's wording is existing
-     * external behaviour and this table freezes the vocabulary (order = the old enum
-     * order, output byte-identical). The set is closed, so a miss can only be a
-     * missed state-machine edit -- then warn, do not silently drop.
-     * WAITING_INPUT is retired (old name = READY), always 0, kept only for order. */
     static const char *const k_state_order[] = {"IDLE",        "WAITING_DEPS", "WAITING_INPUT", "LLM_PROCESSING",
                                                 "TOOL_CALLING", "COMPLETED",     "CANCELLED",     "ERROR"};
     enum
@@ -374,7 +349,6 @@ sds edc_session_status_text(struct edc_session *session, bool is_current, const 
     out = sdscat(out, "\n");
     out = sdscatprintf(out, "- **Tasks**: %d", task_count);
 
-    /* Per-state breakdown, in the frozen word-list order, only for non-zero buckets. */
     bool first_state = true;
     for (size_t s = 0; s < k_state_order_n; s++)
     {
@@ -410,21 +384,6 @@ sds edc_session_status_text(struct edc_session *session, bool is_current, const 
     return out;
 }
 
-/* ── Full state persistence ────────────────────────────────── */
-
-/* ── Where state actually lives now ─────────────────────────────────────────
- * These two functions are the ONLY door the rest of the kernel uses for persistence, so
- * the move to SQLite stops here: the signatures are unchanged and every call site (all
- * 18 of them) is untouched. What used to be "serialize the tree, write session.json,
- * rename" is now "one transaction against <workspace>/edgeclaw.db".
- *
- * The legacy session.json is neither read nor deleted -- this is a development build with
- * no migration path by design (design doc §3.3), so an old file is simply ignored with one
- * WARN. It is left on disk because deleting someone's history on the first run of a new
- * build is not this function's decision to make. */
-
-/* Log the legacy-file warning at most once per session per process: save_state is called
- * at every tool boundary, and a warning per call would bury the log. */
 static void warn_legacy_state_file_once(struct edc_session *session)
 {
     if (!session || session->legacy_state_warned || !session->history_dir)
@@ -441,10 +400,6 @@ static void warn_legacy_state_file_once(struct edc_session *session)
     session->legacy_state_warned = true;
 }
 
-/* The body. The store call is the only thing that gets timed; the cost it reports back
- * (bytes appended to the WAL, rows changed) is what the probe records as "bytes written".
- * Note what is NOT here any more: a second serialization of the tree. It moved to the
- * wrapper, after the clock stopped -- see edc_session_save_state_tagged. */
 static bool session_save_state_impl(struct edc_session *session, struct edc_scheduler *sched,
                                     struct edc_state_flush_cost *out_cost)
 {
@@ -457,10 +412,6 @@ static bool session_save_state_impl(struct edc_session *session, struct edc_sche
     if (!session || session->session_id <= 0)
         return false;
 
-    /* A quarantined session must not persist: its in-memory form is just the shell after
-     * a failed load, so writing it would overwrite a newer database copy with nothing.
-     * (The quarantine flag itself is set by the loader; stage 4 replaces this with a
-     * per-session `broken` column.) */
     if (session->state_quarantined)
     {
         log_warn("save_state: refusing to persist quarantined session %s",
@@ -478,10 +429,6 @@ static bool session_save_state_impl(struct edc_session *session, struct edc_sche
     return ok;
 }
 
-/* tag names the call site ("r8:pre_dispatch", "settle:cancelled", ...) so the
- * baseline CSV can answer "how many flushes does one tool boundary cause" --
- * the number that decides how much work the stage-2 SYNC/DEFERRED merge window
- * has to do. Unknown tags are harmless. */
 bool edc_session_save_state_tagged(struct edc_session *session, struct edc_scheduler *sched,
                                    const char *tag)
 {
@@ -494,17 +441,6 @@ bool edc_session_save_state_tagged(struct edc_session *session, struct edc_sched
 
     if (probe)
     {
-        /* Everything below happens AFTER t1: instrumentation must never be what the timer
-         * sees.
-         *
-         * doc_bytes used to be "the tree serialized a second time". There is no tree any
-         * more -- flush binds the structs directly -- so there is no document whose size
-         * could be reported, and the number it produced described a copy that no longer
-         * exists. It is reported as 0 and the CSV column is documented as retired; the
-         * column that still means something is `io_bytes` (pages the pager actually wrote),
-         * which is measured inside the transaction. Re-deriving an equivalent figure here
-         * would be a second estimator to keep in step with the writer, which is the same
-         * mistake in a smaller form. */
         const size_t doc_bytes = 0;
         long n_tasks = 0;
         long n_msgs = 0;
@@ -523,17 +459,15 @@ bool edc_session_save_state_tagged(struct edc_session *session, struct edc_sched
     return ok;
 }
 
-/* tag names the call site ("r8:pre_dispatch", "settle:cancelled", ...) so the
- * baseline CSV can answer "how many flushes does one tool boundary cause" --
- * the number that decides how much work the stage-2 SYNC/DEFERRED merge window
- * has to do. Unknown tags are harmless. */
+/* The only door the rest of the kernel uses for persistence, so the move to SQLite stops here: the
+ * signatures are unchanged and no call site had to know. A quarantined session must NOT persist --
+ * its in-memory form is the shell left after a failed load, so writing it would overwrite a newer
+ * database copy with nothing. */
 bool edc_session_save_state(struct edc_session *session, struct edc_scheduler *sched)
 {
     return edc_session_save_state_tagged(session, sched, "direct");
 }
 
-/* Body with the measured quantities reported back: how many rows the store produced, and
- * what the loader made of them (tasks / messages) -- the "O(history)" side of the cost. */
 static bool session_load_state_impl(struct edc_session *session, struct edc_scheduler *sched,
                                     int64_t *out_rows, int64_t *out_tasks, int64_t *out_msgs)
 {
@@ -549,10 +483,6 @@ static bool session_load_state_impl(struct edc_session *session, struct edc_sche
 
     warn_legacy_state_file_once(session);
 
-    /* Tell the two "nothing loaded" cases apart BEFORE loading: a session that was never
-     * written may legitimately be saved as an empty tree, but a session that IS in the
-     * database and failed to read must never be overwritten -- that is the v1->v2 incident
-     * this guardrail exists for (a failed load followed by a persist wiped s7). */
     const bool had_rows = edc_state_store_has_session(session->session_id);
 
     if (!edc_state_store_load(session, sched))
@@ -575,10 +505,6 @@ static bool session_load_state_impl(struct edc_session *session, struct edc_sche
         *out_msgs = (int64_t)edc_session_get_message_count(session);
     }
 
-    /* "file_bytes" used to be the size of session.json. The new backend has no single
-     * file to measure, so the column now reports what the load had to produce: rows
-     * (messages + tasks). It is a different unit and is named `rows` in the CSV -- keeping
-     * the old name here would have invited exactly the wrong reading. */
     *out_rows = *out_msgs + *out_tasks;
     return true;
 }
@@ -588,37 +514,25 @@ bool edc_session_load_state(struct edc_session *session, struct edc_scheduler *s
     const bool probe = edc_state_probe_enabled();
     const uint64_t t0 = probe ? edc_state_probe_now_ns() : 0;
 
-    /* int64_t, not long: session_load_state_impl() and edc_state_probe_load() both take
-     * int64_t*, and on a 32-bit target `long` is only 32 bits wide -- passing `long*` there
-     * is an incompatible pointer type (an error with modern GCC, and a silent truncation
-     * before that). It compiled on aarch64 only because `long` happens to be 64-bit there. */
     int64_t rows = 0;
     int64_t n_tasks = 0;
     int64_t n_msgs = 0;
     const bool ok = session_load_state_impl(session, sched, &rows, &n_tasks, &n_msgs);
     const uint64_t t1 = probe ? edc_state_probe_now_ns() : 0;
 
-    /* Every ATTEMPT is recorded, including the ones that found nothing: "we activated 40
-     * sessions and none of them had rows" and "we never load anything" must not look the
-     * same. ok=0 with rows=0 is the brand-new-session case, not a failure. */
     if (probe)
         edc_state_probe_load(t1 - t0, rows, ok, n_tasks, n_msgs,
                              session ? edc_id_str(session->session_id) : NULL, "startup");
     return ok;
 }
 
-/* ── Multi-session support ─────────────────────────────────── */
-
 void edc_session_reset(struct edc_session *session)
 {
     if (!session)
         return;
 
-    /* Clear active task */
     session->active_task = NULL;
 
-    /* Groups (and their tasks) belong to the session — drop them for real, not
-     * just unlink the head pointer. */
     struct edc_task_group *group, *gtmp;
     DL_FOREACH_SAFE(session->groups, group, gtmp)
     {
@@ -627,7 +541,6 @@ void edc_session_reset(struct edc_session *session)
     }
     session->groups = NULL;
 
-    /* the foreground group went with groups */
     session->foreground_group = NULL;
 }
 
@@ -637,6 +550,5 @@ const char *edc_session_get_name(struct edc_session *session)
         return NULL;
     if (session->name)
         return session->name;
-    /* No name: show the id, which is a number. */
     return edc_id_str(session->session_id);
 }

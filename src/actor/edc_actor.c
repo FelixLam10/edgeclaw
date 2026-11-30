@@ -2,14 +2,10 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-/* Atomic 64-bit increment, spelled once for every compiler.
- *
- * `__sync_add_and_fetch` is a GCC/Clang builtin: MSVC does not have it, so on Windows the
- * reference stayed unresolved until link time (`LNK2019: unresolved external symbol
- * __sync_add_and_fetch`) rather than failing where it is written. _InterlockedIncrement64 is
- * the MSVC equivalent and returns the incremented value, like the builtin. */
 #if defined(_MSC_VER)
 #include <intrin.h>
+/* MSVC has no __sync_add_and_fetch; _InterlockedIncrement64 is its equivalent and also
+ * returns the incremented value. */
 static __inline uint64_t edc_atomic_inc_u64(volatile uint64_t *p)
 {
     return (uint64_t)_InterlockedIncrement64((volatile __int64 *)p);
@@ -82,8 +78,8 @@ void edc_actor_runner_start(edc_actor_runner_t *runner)
     if (!runner)
         return;
     uv_thread_create(&runner->thread, actor_thread_func, runner);
-    /* Before anything can try to stop us: the join must not depend on the thread having
-     * got as far as setting `running`. */
+    /* Before anything can try to stop us: the join must not depend on the thread having got
+     * as far as setting `running`. */
     runner->thread_started = 1;
 
     for (int i = 0; i < runner->actor_count; ++i)
@@ -95,8 +91,8 @@ void edc_actor_runner_start(edc_actor_runner_t *runner)
 
 void edc_actor_runner_stop(edc_actor_runner_t *runner)
 {
-    /* `thread_started`, not `running`: see the field's comment. Joining a thread that has
-     * already exited is fine and still required (it reaps it). */
+    /* `thread_started`, not `running` (see the field). Joining a thread that already exited
+     * is both fine and required: it reaps it. */
     if (!runner || !runner->thread_started)
         return;
 
@@ -117,31 +113,18 @@ void edc_actor_runner_free(edc_actor_runner_t *runner)
         edc_actor_runner_stop(runner);
     }
 
-    /* Closing the handles is not enough on its own. uv_close() is asynchronous: the handle
-     * is only unlinked when the loop runs again, and until then uv_loop_close() returns
-     * UV_EBUSY. That matters beyond a leaked handle, because uv_spawn() registers a child
-     * watcher in libuv's PROCESS-GLOBAL signal tree -- free the loop while that watcher is
-     * still linked and the tree keeps a pointer into freed memory, so the next uv_spawn()
-     * anywhere in this process reads it. ASan reports that as a heap-use-after-free in
-     * uv__signal_compare, several frames away from anything this file owns.
-     *
-     * The thread path had this drain inside actor_thread_func(); a runner whose loop is
-     * pumped by the caller (no edc_actor_runner_start(), which is how the shell tool's
-     * tests drive it) never went through it.
-     *
-     * Bounded rather than UV_RUN_DEFAULT: a child that is still running would keep a
-     * default run going indefinitely, and shutdown must not hang. */
+    /* uv_close() is asynchronous: the handles are unlinked only when the loop runs again, and
+     * uv_loop_close() answers UV_EBUSY until then. Draining matters for more than leaks -- a
+     * child watcher left linked in libuv's process-global tree points into freed memory. */
     uv_walk(&runner->loop, close_all_handles_cb, NULL);
     for (int i = 0; i < 50 && uv_run(&runner->loop, UV_RUN_NOWAIT) != 0; i++)
     {
     }
 
+    /* Something is still registered. Leaking the loop is the lesser failure: freeing it is
+     * what corrupts libuv's global state, and the crash surfaces in an unrelated caller. */
     if (uv_loop_close(&runner->loop) != 0)
     {
-        /* Something is still registered -- an active request, or a handle whose close the
-         * drain above could not complete. Leaving the loop allocated leaks it, which is
-         * the lesser failure: freeing it is what corrupts libuv's global state, and the
-         * crash would surface in an unrelated caller. */
         return;
     }
 

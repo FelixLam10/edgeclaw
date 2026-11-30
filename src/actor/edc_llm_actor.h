@@ -17,33 +17,24 @@ typedef struct
 
 struct edc_llm_actor_req
 {
-    /* The in-flight turn's messages that still have to be sent, as an OWNED array: from
-     * its folded_prefix to the end. It used to be (EdcQueue *turn, turn_begin) pointing
-     * into the live turn; messages are rows now, so the producer loads the span and hands
-     * the array over. NULL = nothing to append. */
+    /* OWNED: the in-flight turn's messages still to be sent, from folded_prefix to the end.
+     * NULL = nothing to append. */
     cJSON *turn_tail;
     cJSON *history;
     cJSON *tools;
-    /* Stable per-conversation key for the provider's automatic prefix cache (OpenAI's
-     * `prompt_cache_key`): one conversation's requests then share a cache shard instead of
-     * landing on whichever shard the load balancer picks. The producer sets it from the
-     * group id; NULL = the field is not sent. Freed with the request. */
+    /* The provider's prefix-cache key (`prompt_cache_key`), set from the group id so one
+     * conversation keeps one cache shard. NULL = the field is not sent. Freed with the request. */
     sds cache_key;
-    bool history_owned; /* Phase 5: true = history needs cJSON_Delete */
-    cJSON *tail_parts;  /* owned by req: an ARRAY of role=system messages appended in
-                           order at the absolute tail of messages (after the turn).
-                           Everything in it is a request-time runtime reminder valid
-                           only for this call: [0] the L2 session-memory notice (if any),
-                           [1] the todo reminder (after throttling). NULL/empty = none. */
-    int max_tokens;     /* > 0 = the body carries "max_tokens" (only the fold's summary
-                           call needs it: the summary must fit in the reserve, see
-                           EDC_FOLD_SUMMARY_MAX_TOKENS). A normal reply sets no cap;
-                           0 = do not send the field */
+    bool history_owned; /* true = history needs cJSON_Delete */
+    cJSON *tail_parts;  /* owned: ARRAY of role=system reminders appended after the turn, valid
+                           for this call only -- [0] session-memory notice, [1] todo reminder */
+    int max_tokens;     /* > 0 = the body carries "max_tokens" (only the fold's summary call
+                           needs it, to fit the reserve); 0 = omit the field */
 };
 
 
-/* Payload for BC_ACTOR_MSG_LLM_SET_CONFIG: new provider settings. Any field
- * may be NULL/empty to leave it unchanged. Owned by the message. */
+/* Payload for BC_ACTOR_MSG_LLM_SET_CONFIG. A NULL/empty field is left unchanged. Owned by
+ * the message. */
 struct edc_llm_api_conf_update
 {
     sds api_url;
@@ -59,9 +50,8 @@ extern void edc_llm_actor_req_free(struct edc_llm_actor_req *req);
 extern struct edc_llm_actor_resp *edc_llm_actor_resp_new();
 extern void edc_llm_actor_resp_free(struct edc_llm_actor_resp *resp);
 
-/* Whether a chat-completions message key may travel to the provider. Everything else in a
- * stored message is ours (the folded-paste payload, a tool-set delta's bookkeeping) and is
- * dropped on the way out -- see llm_add_wire_message. Exposed so a test can pin the policy. */
+/* Whether a chat-completions message key may travel to the provider: everything else in a
+ * stored message is ours and is dropped on the way out (see llm_add_wire_message). */
 extern bool edc_llm_wire_key_is_standard(const char *key);
 
 #endif

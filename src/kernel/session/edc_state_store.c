@@ -17,7 +17,7 @@
 #include "edc_version.h"
 
 #include "edc_config.h"
-#include "edc_compat.h" /* lstat + S_ISLNK: refuse_symlink() needs them on every platform */
+#include "edc_compat.h"
 #include "edc_datetime_utils.h"
 #include "edc_error.h"
 #include "edc_file_utils.h"
@@ -35,7 +35,7 @@
 #include "sds.h"
 #include "sqlite3.h"
 
-#include <inttypes.h> /* PRId64 */
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,104 +48,53 @@
 
 #include <uv.h>
 
-/* ── Process-global connection ───────────────────────────────────────────────
- * One workspace per process (design doc §3.1: a single database, not one per session),
- * so a single connection. Deliberately not passed around: the store has no reason to
- * exist twice in one process, and threading it through every session/task call site
- * would be noise. */
+/* One workspace per process, so one connection. Deliberately not passed around: threading it
+ * through every session/task call site would be noise. */
 static sqlite3 *g_db = NULL;
-static sds g_db_path = NULL;   /* resolved absolute path, owned */
-static sds g_ws_dir = NULL;    /* resolved workspace it was opened for, owned */
-static sds g_ws_raw = NULL;    /* the workspace string as the caller spelled it, owned */
+static sds g_db_path = NULL; /* resolved absolute path, owned */
+static sds g_ws_dir = NULL;
+static sds g_ws_raw = NULL;
 
-/* Identity of the database file this connection was opened on. If the file is later
- * removed or replaced (a test that wipes its workspace, or someone deleting the database
- * to recreate it), the open handle would keep writing into an unlinked inode and every
- * subsequent read would see nothing. Comparing the identity before each use turns that
- * silent split-brain into a reopen. dev/ino are 0 on platforms without st_ino, where
- * exists_if_same() falls back to "the path still exists". */
+/* Identity of the file this connection was opened on. If the file is later removed or replaced
+ * (a test wiping its workspace, someone deleting the DB to recreate it), the open handle would keep
+ * writing into an unlinked inode and every read would see nothing. Comparing before each use turns
+ * that silent split-brain into a reopen. Both are 0 where st_ino is unavailable, and
+ * exists_if_same() then falls back to "the path still exists". */
 static uint64_t g_db_dev;
 static uint64_t g_db_ino;
 
-/* ── Schema ─────────────────────────────────────────────────────────────────
- * Transcribed from design doc §4. Three rules the DDL follows:
- *   1. every structure in the old session.json has a column (no whole-subtree blobs),
- *      otherwise neither queries nor incremental writes are possible;
- *   2. messages keep the wire fields in one `body` JSON and everything the runtime asks
- *      about in columns (see kStoreOnlyMsgKeys). The split has exactly one source of truth
- *      per value: a field is either a column or in `body`, never both -- storing a value in
- *      two places is what let `ts` drift between an integer column and a display string in
- *      v2;
- *   3. ordering is explicit (`ord`), never rowid: groups are a linked list and turns are
- *      a utarray, so insertion order is not something SQLite can infer.
- *
- * `end_state` is not called `end`: SQL keyword. There is no `extra` escape hatch: an
- * unused TEXT column is not a plan for the future, it is a place for data to accumulate
- * that nothing reads (both were dropped in the v3 review).
- *
- * EVERY timestamp column is INTEGER: seconds since the Unix epoch. That is the one
- * convention the in-memory code already uses (edc_datetime_now() is time(NULL)), so the
- * database does not invent a second one. Two conversions happen at the edges and nowhere
- * else:
- * In memory the timestamps are integers too (struct edc_session holds uint64_t), so a save
- * or a load never converts anything. Formatting happens only where a human reads it: the
- * CLI replies and the status JSON the TUI consumes.
- * Columns holding 0 mean "unknown" (the same sentinel the C structs use), never 1970. */
+/* The DDL follows three rules: every structure the runtime needs has a column (no whole-subtree
+ * blobs); a value lives EITHER in a column OR in messages.body, never both; and ordering is an
+ * explicit `ord`, never rowid. Every timestamp column is INTEGER unix seconds, the same convention
+ * the in-memory structs use, with 0 meaning "unknown". */
 static const char *const EDC_SCHEMA_SQL =
-    /* No `meta` key/value table: it was declared in v1 and never written to. A table that
-     * nothing reads is a table that will quietly disagree with the real state. */
 
     "CREATE TABLE IF NOT EXISTS sessions ("
-    /* AUTOINCREMENT for the same reason tasks.task_id uses it: a session id must never
-     * be reused. A recycled id would land a new session on a removed one's directory and
-     * land on a removed one's directory. This is the invariant <ws>/.session_seq used to
-     * provide. */
+    /* AUTOINCREMENT so an id is never reused: a recycled session id would land a new session on a
+     * removed one's directory. */
     "  session_id            INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  name                  TEXT NOT NULL,"
     "  created_at            INTEGER,"
     "  last_active           INTEGER,"
-    /* NOT NULL: a session without a directory is stored as '' (unbound), never NULL.
-     * A load of '' pins the session to the launch dir (see edc_state_store_load). All
-     * session INSERTs pass workdir explicitly; the DEFAULT is a belt-and-braces guard
-     * for any future INSERT that forgets the column (a migrated v15 db has no default). */
     "  workdir               TEXT NOT NULL DEFAULT '',"
     "  active_task_id        INTEGER, /* tasks.task_id, 0/NULL = none */"
     "  foreground_group_id   INTEGER, /* groups.group_id, 0/NULL = none */"
     "  next_completion_seq   INTEGER NOT NULL DEFAULT 1,"
-    /* Which session the UI is on. It used to live only in sessions.json's
-     * active_session_id, which is why the session LIST also lived there: the index was the
-     * only place the answer to "where am I" could be written. As a column it is one row to
-     * update, it survives a kill, and the list can be a plain query.
-     *
-     * A partial unique index (below) enforces the invariant "at most one active session"
-     * instead of trusting every writer to clear the others. */
     "  is_active             INTEGER NOT NULL DEFAULT 0,"
-    /* `archived` and `broken` were forward-looking placeholders with no reader and no
-     * writer (the load guard uses the in-memory state_quarantined flag). Declared columns
-     * with no owner are how a schema rots. */
     "  memo_next_seq         INTEGER NOT NULL DEFAULT 0,"
     "  memo_next_entry_id    INTEGER NOT NULL DEFAULT 0,"
     "  memo_pruned_before    INTEGER NOT NULL DEFAULT 0,"
     "  updated_at            INTEGER NOT NULL"
     ");"
-    /* At most one active session, enforced by the database rather than by every writer
-     * remembering to clear the others. */
     "CREATE UNIQUE INDEX IF NOT EXISTS sessions_one_active ON sessions(is_active) WHERE is_active=1;"
     "CREATE INDEX IF NOT EXISTS sessions_by_created ON sessions(created_at);"
 
     "CREATE TABLE IF NOT EXISTS groups ("
     "  session_id         INTEGER NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,"
-    /* No `leader_task_id`: the leader IS the task whose id equals `group_id`
-     * (edc_task_group_new / set_leader both set group_id from the leader's task_id), so a
-     * separate column could only ever hold the same string. Its `is_orphaned` twin stays:
-     * a group whose leader left keeps its id but has no leader any more, and that is not
-     * recoverable from the remaining rows. */
     "  group_id           INTEGER NOT NULL,"
     "  is_orphaned        INTEGER NOT NULL DEFAULT 0,"
-    /* v17: group retirement. 0/false = active. */
     "  is_archived        INTEGER NOT NULL DEFAULT 0,"
     "  archived_at        INTEGER NOT NULL DEFAULT 0,"
-    /* v17: persistent idle clock (epoch seconds, 0 = busy/unknown). */
     "  idle_since         INTEGER NOT NULL DEFAULT 0,"
     "  kind               TEXT NOT NULL DEFAULT 'user',"
     "  memory             TEXT,"
@@ -153,17 +102,9 @@ static const char *const EDC_SCHEMA_SQL =
     "  memory_created_at  INTEGER NOT NULL DEFAULT 0,"
     "  memory_updated_at  INTEGER NOT NULL DEFAULT 0,"
     "  memory_covers_to   INTEGER NOT NULL DEFAULT 0,"
-    /* v10: the reduced L1/L2 corpus budget after consecutive memory-round failures.
-     * 0 = the full cap. Persisted so a restart cannot restore a giant prompt that just
-     * timed out and re-send it with the failure streak (in-memory) already cleared. */
     "  fold_corpus_budget INTEGER NOT NULL DEFAULT 0,"
-    /* v11: the fold-failure state. fold_failure_state = consecutive volume-related
-     * failures (0..EDC_FOLD_MAX_FAILURES), fold_held = 1 while the barrier is live and
-     * window-based automatic folding is suspended. Persisted so a restart cannot
-     * silently unfreeze a group that is still waiting for a retry. */
     "  fold_failure_state INTEGER NOT NULL DEFAULT 0,"
     "  fold_held          INTEGER NOT NULL DEFAULT 0,"
-    /* v14: independent corpus budget for the two-stage extract's L1 summary. */
     "  extract_summary_budget INTEGER NOT NULL DEFAULT 0,"
     "  ord                INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (session_id, group_id)"
@@ -173,21 +114,15 @@ static const char *const EDC_SCHEMA_SQL =
     "CREATE TABLE IF NOT EXISTS group_fold_files ("
     "  session_id INTEGER NOT NULL,"
     "  group_id   INTEGER NOT NULL,"
-    /* Which list a path belongs to. v7: without it the two lists had to share one flat
-     * column, and the flush wrote NEITHER because it mistook the {"modified","read"} object
-     * for a flat array -- the table was empty on every workspace since the store landed. */
     "  kind       TEXT NOT NULL,"
-    "  ord        INTEGER NOT NULL,"  /* per (group, kind) */
+    "  ord        INTEGER NOT NULL,"
     "  path       TEXT NOT NULL,"
     "  PRIMARY KEY (session_id, group_id, kind, ord),"
     "  FOREIGN KEY (session_id, group_id) REFERENCES groups(session_id, group_id) ON DELETE CASCADE"
     ");"
 
     "CREATE TABLE IF NOT EXISTS tasks ("
-    /* AUTOINCREMENT, not a bare INTEGER PRIMARY KEY: SQLite then never hands out an id
-     * twice, even after the row is deleted. That is the invariant the old .task_seq
-     * high-water file existed to provide -- a task id must not be reused, or a resumed
-     * task could collide with a new one. It costs one row in sqlite_sequence. */
+    /* AUTOINCREMENT for the same reason: a resumed task must not collide with a new one. */
     "  task_id                   INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  session_id                INTEGER NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,"
     "  group_id                  INTEGER NOT NULL,"
@@ -226,9 +161,6 @@ static const char *const EDC_SCHEMA_SQL =
     "  last_hist_len             INTEGER NOT NULL DEFAULT 0,"
     "  last_turn_len             INTEGER NOT NULL DEFAULT 0,"
     "  memo_seen_seq             INTEGER NOT NULL DEFAULT 0,"
-    /* v8: whether this task has received the memory CATALOGUE (the "what exists" card).
-     * It is separate state, not `memo_seen_seq == 0`: one watermark cannot express both
-     * "never saw the index" and "the feed is empty". */
     "  memo_baseline_done        INTEGER NOT NULL DEFAULT 0,"
     "  last_prefix_tokens        INTEGER NOT NULL DEFAULT 0,"
     "  redirect_stdout           TEXT,"
@@ -270,88 +202,38 @@ static const char *const EDC_SCHEMA_SQL =
     "  folded_prefix INTEGER NOT NULL DEFAULT 0,"
     "  memo_prefix   INTEGER NOT NULL DEFAULT 0,"
     "  is_active     INTEGER NOT NULL DEFAULT 0,"
-    /* Materialized so the runtime never has to walk the rows to answer "how long" or
-     * "how many tokens": the same role struct edc_turn used to play in memory. */
     "  msg_count     INTEGER NOT NULL DEFAULT 0,"
     "  token_count   INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (task_id, turn_ord)"
     ");"
 
+    /* session_id / group_id are DENORMALIZED on purpose: nearly every read asks for one session's
+     * or group's messages and this saves a join to tasks. They can drift -- they did -- so every
+     * statement that changes task_id must re-derive them (see edc_msg_turn_move). Correct by
+     * discipline, not by construction: the price of the join they save. */
     "CREATE TABLE IF NOT EXISTS messages ("
     "  id         TEXT NOT NULL PRIMARY KEY,"
-    /* Denormalized on purpose: nearly every read asks for one session's or one group's
-     * messages, and carrying the two keys here saves a join to tasks every time.
-     *
-     * These CAN drift -- they did: edc_msg_turn_move() re-keyed a turn without touching
-     * them, so a moved message kept claiming its old group. Every statement that changes
-     * task_id here has to re-derive them (see edc_msg_turn_move). They are correct by
-     * discipline, not by construction, which is the price of the join they save. */
     "  session_id INTEGER NOT NULL,"
     "  group_id   INTEGER NOT NULL,"
     "  task_id    INTEGER NOT NULL,"
     "  turn_ord   INTEGER NOT NULL,"
     "  msg_ord    INTEGER NOT NULL,"
-    /* Metadata the model never sees. Each of these used to live INSIDE the message JSON
-     * next to the wire fields, which meant the same value existed twice (a `ts` column and
-     * a "ts" string inside the JSON) and had to be converted back and forth. They are
-     * columns now, and the JSON holds only what goes on the wire. */
     "  role       TEXT,"
     "  mid        TEXT,"
     "  ts         INTEGER NOT NULL DEFAULT 0,"
     "  render     TEXT,"
     "  synthetic  INTEGER NOT NULL DEFAULT 0,"
     "  payload    TEXT,"
-    /* Token estimate, computed once when the message is appended. Token accounting is
-     * then a SUM over an index range instead of re-estimating every message per request. */
+    /* tokens: estimated once at append, so accounting is a SUM over an index range instead of a
+     * re-estimate per request. body: only what goes on the wire -- every metadata field above is a
+     * column, so no value exists twice. */
     "  tokens     INTEGER NOT NULL DEFAULT 0,"
-    /* THE WIRE BODY: the message minus the store-only fields above. Deliberately kept as
-     * one JSON document rather than exploded into content/tool_calls/... columns: the
-     * runtime passes a message through almost verbatim, and unknown provider fields
-     * (reasoning_content, refusals, future additions) must ride along untouched. */
     "  body       TEXT NOT NULL,"
     "  FOREIGN KEY (task_id, turn_ord) REFERENCES turns(task_id, turn_ord) ON DELETE CASCADE"
     ");"
-    /* The positional key still needs its own index: with `id` as the primary key, the
-     * loader's range scan (WHERE task_id=? AND turn_ord=? ORDER BY msg_ord) has nothing
-     * to use otherwise. MEASURED: without this index that query is a full scan plus a
-     * temp B-tree -- 13683 ms instead of 33.9 ms for a 40108-message session, a 400x
-     * regression that is invisible in any small test. With it, the cost of having `id` as
-     * the primary key instead of the positional key is +23% on the flush (0.0252 ->
-     * 0.0310 ms) and nothing on the load. */
     "CREATE UNIQUE INDEX IF NOT EXISTS messages_natural ON messages(task_id, turn_ord, msg_ord);"
     "CREATE INDEX IF NOT EXISTS messages_by_mid ON messages(mid) WHERE mid IS NOT NULL;"
-    /* One group's messages in storage order: what request assembly reads. session_id leads
-     * so a session-wide scan (the recall/search paths) uses the same index. */
     "CREATE INDEX IF NOT EXISTS messages_by_group ON messages(session_id, group_id, task_id, turn_ord, msg_ord);"
-    /* DELIBERATELY a rowid table (no WITHOUT ROWID) -- measured, not assumed.
-     *
-     * The obvious design is WITHOUT ROWID: the PK is (task_id, turn_ord, msg_ord) and the
-     * loader reads a turn's messages as a PK range scan, which looks like the one case
-     * WITHOUT ROWID is perfect for. It measured 44% SLOWER than a rowid table:
-     *
-     *     reading every message of a 40108-message session (median of 5)
-     *       WITHOUT ROWID                 58.88 ms
-     *       rowid table + PK index        32.92 ms      (-44%)
-     *     steady-state flush, 3 messages
-     *       WITHOUT ROWID                  0.039 ms
-     *       rowid table + PK index         0.025 ms      (-36%)
-     *
-     * Why: WITHOUT ROWID puts the row -- including the ~4 KB `json` -- in the PK B-tree's
-     * leaf pages, so the leaves are huge and the index itself is the data. A rowid table
-     * keeps the PK index small (keys + rowid) and puts the payload in a table clustered by
-     * insertion order, which matches how the loader walks tasks.
-     *
-     * This also deletes a hazard recorded earlier: on a WITHOUT ROWID table, adding a
-     * secondary index on a PK prefix (task_id) made the planner take that index and then
-     * hop into the PK B-tree for the payload -- 5x slower loads (54 -> 280 ms). On a
-     * rowid table the same index costs ~10% and the planner keeps using the PK index, so
-     * the trap is gone. There is nevertheless no index on messages(task_id): the PK index
-     * already answers `count(*)` as a COVERING INDEX, without touching `json`.
-     *
-     * `PRIMARY KEY` on a rowid table creates a real unique index, so ON CONFLICT
-     * (task_id, turn_ord, msg_ord) DO UPDATE ... WHERE works -- the stage-2 upsert.
-     */
-
 
     "CREATE TABLE IF NOT EXISTS memo_entries ("
     "  session_id  INTEGER NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,"
@@ -366,8 +248,6 @@ static const char *const EDC_SCHEMA_SQL =
     "  created_at  INTEGER NOT NULL DEFAULT 0,"
     "  updated_at  INTEGER NOT NULL DEFAULT 0,"
     "  superseded  INTEGER NOT NULL DEFAULT 0,"
-    /* v13: two independent usage signals -- get_count = DETAIL read via memory_get,
-     * search_count = memory_search hit shown to the model. Neither counts memory_list. */
     "  get_count    INTEGER NOT NULL DEFAULT 0,"
     "  search_count INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (session_id, entry_id)"
@@ -381,22 +261,10 @@ static const char *const EDC_SCHEMA_SQL =
     "  kind       TEXT,"
     "  title      TEXT,"
     "  summary    TEXT,"
-    /* v8: EDC_MEMO_F_* mask of the fields this change touched. 0 = unknown (rows written
-     * before v8). Persisted so a restart does not erase the layering of past changes. */
     "  changed    INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (session_id, seq)"
     ");"
 
-    /* v9: the TUI's view state. This is the chat transcript (one bubble per line)
-     * that used to live in a per-session transcript file. It is NOT part of
-     * `messages`: that table is model state (wire messages under a task/turn) and
-     * feeding interface feedback into it would change LLM context assembly. Keeping
-     * the bubbles in their own table gives the UI one durable, paged authority
-     * without touching any model-side reader. See docs/chat-bubbles-in-db.md.
-     *
-     * `line` is the ENCODED transcript line (EncodeTranscriptLine), verbatim; every
-     * reader reuses DecodeTranscriptLine, so no escape rule is duplicated. session_id
-     * is TEXT because that is the identity the frontend and channel events carry. */
     "CREATE TABLE IF NOT EXISTS chat_bubbles ("
     "  session_id     TEXT NOT NULL,"
     "  seq            INTEGER NOT NULL,"
@@ -410,15 +278,12 @@ static const char *const EDC_SCHEMA_SQL =
     ");"
     "CREATE INDEX IF NOT EXISTS chat_bubbles_by_session ON chat_bubbles(session_id, seq DESC);"
 
-    /* v15: scheduled jobs. Replaces workspace/jobs.json. Each row is one job; the
-     * schedule fields are regular columns so they can be inspected in SQL. `channel`
-     * is the one structured-but-never-queried field, kept as a JSON text column. */
     "CREATE TABLE IF NOT EXISTS jobs ("
     "  job_id         TEXT PRIMARY KEY,"
     "  name           TEXT NOT NULL DEFAULT '',"
     "  message        TEXT NOT NULL DEFAULT '',"
     "  channel        TEXT NOT NULL DEFAULT '',"
-    "  kind           TEXT NOT NULL,"          /* 'at' | 'every' | 'cron' */
+    "  kind           TEXT NOT NULL,"
     "  tz             TEXT NOT NULL DEFAULT '',"
     "  every_seconds  INTEGER NOT NULL DEFAULT 0,"
     "  cron_expr      TEXT NOT NULL DEFAULT '',"
@@ -427,15 +292,10 @@ static const char *const EDC_SCHEMA_SQL =
     ");"
     "CREATE INDEX IF NOT EXISTS jobs_by_next_run ON jobs(next_run_at);";
 
-/* The tables a healthy database must contain. Used by the post-DDL sanity check so a
- * half-applied schema fails here rather than as a mysterious SQL error later. */
 static const char *const EDC_EXPECTED_TABLES[] = {
     "sessions", "groups", "group_fold_files", "tasks", "task_deps", "task_tool_calls",
     "turns", "messages", "memo_entries", "memo_events", "chat_bubbles", "jobs", NULL};
 
-/* ── Small SQL helpers ─────────────────────────────────────────────────────── */
-
-/* Run a statement, logging the SQLite error on failure. */
 static bool exec_sql(sqlite3 *db, const char *sql, const char *what)
 {
     char *err = NULL;
@@ -482,11 +342,6 @@ static int query_int(sqlite3 *db, const char *sql, int fallback)
     return out;
 }
 
-/* ── Startup safety: filesystem type ────────────────────────────────────────
- * SQLite's locking is documented to be unreliable on network filesystems; a shared
- * workspace over NFS/SMB would corrupt the database. This is a whitelist of local
- * filesystems, so an unknown/remote one refuses startup (design doc §7.7). There is no
- * JSON fallback to degrade to -- refusing is the only safe answer. */
 #if defined(__linux__)
 static bool fs_type_is_local(const char *dir, const char **why)
 {
@@ -498,14 +353,14 @@ static bool fs_type_is_local(const char *dir, const char **why)
     }
     switch ((uint64_t)sfs.f_type)
     {
-    case 0xEF53:       /* ext2/3/4 */
-    case 0x58465342:   /* XFS */
-    case 0x9123683E:   /* BTRFS */
-    case 0x01021994:   /* tmpfs */
-    case 0x2FC12FC1:   /* ZFS */
-    case 0xF2F52010:   /* F2FS */
-    case 0x794C7630:   /* overlayfs (containers) */
-    case 0xCA451A4E:   /* bcachefs */
+    case 0xEF53:
+    case 0x58465342:
+    case 0x9123683E:
+    case 0x01021994:
+    case 0x2FC12FC1:
+    case 0xF2F52010:
+    case 0x794C7630:
+    case 0xCA451A4E:
         return true;
     default:
         *why = "not a local filesystem (SQLite locking is unreliable over network mounts)";
@@ -517,23 +372,12 @@ static bool fs_type_is_local(const char *dir, const char **why)
 {
     (void)dir;
     (void)why;
-    /* Windows (NTFS/ReFS) and macOS (APFS/HFS+) are local by construction here; SQLite's
-     * own locking is used on both. Nothing to check. */
     return true;
 }
 #endif
 
-/* ── Startup safety: symlinks ───────────────────────────────────────────────
- * The workspace is writable by the model, which has already planted
- * `workspace/jobs.json -> ~/.edgeclaw/config.json` once (see edc_file_fopen_safe). A
- * symlinked database would let a model redirect our writes onto any file the process can
- * open, so any of the three files being a link refuses startup.
- *
- * Enforced on Windows too. It could not be, while src/common/edc_compat.h stubbed
- * lstat() as stat() and S_ISLNK() as 0 -- that is, while the platform could not tell a link
- * from its target, so this `#ifndef _WIN32` was a hole rather than a deliberate limitation.
- * edc_compat.h now implements both (a reparse point is a link), which makes the same check
- * meaningful on both platforms. */
+/* The workspace is MODEL-WRITABLE, so a symlink there is an escape hatch: this exact hole was
+ * exploited once with jobs.json. lstat, not stat -- the link itself is what must be refused. */
 static bool refuse_symlink(const char *path, const char *what)
 {
     struct stat st;
@@ -545,7 +389,6 @@ static bool refuse_symlink(const char *path, const char *what)
     return true;
 }
 
-/* Realpath of an existing directory, or NULL. */
 static sds resolve_dir(const char *path)
 {
     uv_fs_t req;
@@ -556,42 +399,6 @@ static sds resolve_dir(const char *path)
     return out;
 }
 
-/* ── One process per workspace ──────────────────────────────────────────────
- * WAL already does the locking that protects PAGES: readers and the writer never block
- * each other, and SQLite schedules concurrent writers itself. What WAL cannot protect is
- * MEANING. Two agent processes each hold a divergent in-memory tree and each write a
- * whole-session snapshot; SQLite commits both, the last one wins, and the user's data is
- * gone with no error anywhere. "One agent process per workspace" is therefore ours to
- * enforce.
- *
- * It is enforced with SQLite's OWN lock, not a second mechanism: locking_mode=EXCLUSIVE
- * says "this database belongs to this connection", and every other connection -- another
- * process, or a second one in this process -- gets SQLITE_BUSY until we close it. One
- * invariant, one lock.
- *
- * Deliberately NOT a flock:
- *  - not on the database file: on macOS/BSD flock() and the fcntl() locks SQLite uses are
- *    the same domain, so holding one there makes SQLite's own first read fail with
- *    SQLITE_BUSY and startup dies in quick_check;
- *  - not on a sidecar .lock file: the workspace is model-writable, so that is one more
- *    path the model can see, one more symlink to defend against, one more file for tests
- *    and users to clean up, and one more thing to get wrong -- for no gain, since SQLite
- *    already has the lock we need;
- *  - not on the workspace directory: same objection, one fewer file but still a second
- *    lock to keep in step with this one.
- *
- * The cost, stated plainly: while an agent runs, nothing else can read the database --
- * `sqlite3 edgeclaw.db` included. Anything that needs to look at the rows of a LIVE store
- * goes through edc_state_store_handle(). Diagnostics that only need the file (backup,
- * export, integrity check) run against a stopped agent. If a hot read ever becomes a hard
- * requirement, this is the decision to revisit, and the replacement is one flock on the
- * workspace directory -- still a single lock, still no new file. */
-
-/* Take the database exclusively, and give "another instance has it" its own sentence.
- *
- * locking_mode=EXCLUSIVE is only a request: the lock is actually taken by the next
- * statement that reads the file. So the check has to force a read, and that read is the
- * same quick_check(1) startup wants anyway -- one statement, both answers. */
 static bool claim_exclusive(sqlite3 *db, const char *path)
 {
     if (!exec_sql(db, "PRAGMA locking_mode=EXCLUSIVE", "PRAGMA locking_mode"))
@@ -609,9 +416,6 @@ static bool claim_exclusive(sqlite3 *db, const char *path)
     if (!is_exclusive)
         return false;
 
-    /* Cheap corruption probe before anything else touches the file, and the statement
-     * that actually takes the lock. On failure the WAL is left in place for
-     * `edgeclaw db salvage` rather than silently discarded. */
     char *integrity = query_text(db, "PRAGMA quick_check(1)");
     if (integrity && strcmp(integrity, "ok") == 0)
     {
@@ -619,9 +423,6 @@ static bool claim_exclusive(sqlite3 *db, const char *path)
         return true;
     }
 
-    /* Distinguish "somebody else is here" from "this file is damaged": they need
-     * different sentences and different fixes, and a bare SQLITE_BUSY is not a
-     * diagnosable error. */
     const int rc = sqlite3_errcode(db);
     if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED)
         log_error("state_store: another edgeclaw instance is using this workspace (%s is "
@@ -678,37 +479,19 @@ static bool claim_exclusive(sqlite3 *db, const char *path)
  *   wal_autocheckpoint=1000   ~4 MB of WAL before an automatic checkpoint; a deep idle
  *                             checkpoint (TRUNCATE) happens on close.
  */
+/* A deliberate set, not a copy of somebody's blog post. synchronous=NORMAL in particular: it is
+ * safe with WAL and is what makes a flush affordable on every message. */
 static bool apply_pragmas(sqlite3 *db)
 {
     if (!exec_sql(db, "PRAGMA journal_mode=WAL", "PRAGMA journal_mode"))
         return false;
 
-    /* The page cache is the session cache: the message rows the runtime re-reads
-     * (the live tail of a conversation) stay resident as PAGES, and every reader --
-     * fold, token accounting, request assembly -- sees them through the same cache.
-     * 8 MiB is ~2k pages, enough for the unfolded tail of a long session: the corpus
-     * is read a bounded slice at a time, never the whole table.
-     *
-     * Negative = KiB and per-connection, so this never rewrites a persisted setting
-     * into somebody's database file. */
     if (!exec_sql(db, "PRAGMA cache_size=-8192", "PRAGMA cache_size"))
         return false;
 
-    /* Memory-mapping the read path was the single largest resident-memory cost:
-     * SQLite clamps mmap_size to the file size, so on a workspace whose DB has
-     * grown to ~116 MiB the ENTIRE database stayed mapped (measured 119 MiB RSS,
-     * ~25% of the process) even though only the live tail is ever read. The OS page
-     * cache already caches those pages for us without pinning them into our RSS,
-     * so leave mmap off and let SQLite use the bounded page cache above.
-     *
-     * Measured with tests/probe_sqlite_rss.c on a 33k-message DB (full scan of
-     * messages.body): 512M/64M -> 119.3 MiB, 0/8M -> 12.2 MiB, i.e. ~106 MiB
-     * saved. Writes still go through the WAL either way. */
     if (!exec_sql(db, "PRAGMA mmap_size=0", "PRAGMA mmap_size"))
         return false;
 
-    /* Verify instead of trusting: on a filesystem that cannot do WAL, SQLite keeps the
-     * previous journal mode and only reports it here. */
     char *mode = query_text(db, "PRAGMA journal_mode");
     const bool is_wal = mode && strcmp(mode, "wal") == 0;
     if (!is_wal)
@@ -726,17 +509,6 @@ static bool apply_pragmas(sqlite3 *db)
            exec_sql(db, "PRAGMA wal_autocheckpoint=1000", "PRAGMA wal_autocheckpoint");
 }
 
-/* ── Version handling ───────────────────────────────────────────────────────
- * One schema version (`EDC_DB_VERSION`) and one upgrade direction: forward, one step at a
- * time, through the registry in edc_state_migrate.c.
- *
- * A mismatch used to be terminal -- "remove the file to recreate it". It is not any more:
- * from v1.0 on, a workspace that a previous EdgeClaw wrote is MIGRATED (backed up first,
- * verified, one transaction per step), and only a NEWER schema is refused, because reading
- * a newer file with an older binary is how data gets silently dropped. */
-/* Every table the schema promises must exist. Shared by the create path and the migrate
- * path: a partial schema should fail here, with a sentence a user can act on, rather than
- * as a confusing SQL error in the middle of a flush. */
 static bool require_expected_tables(sqlite3 *db, const char *when)
 {
     for (int i = 0; EDC_EXPECTED_TABLES[i]; i++)
@@ -754,19 +526,6 @@ static bool require_expected_tables(sqlite3 *db, const char *when)
     return true;
 }
 
-/* Four cases, in the order they are decided:
- *
- *  1. same version        -> nothing to do.
- *  2. newer version       -> REFUSE. A database written by a newer build cannot be
- *                            understood by this one, and pretending otherwise would
- *                            corrupt it. The answer is "update EdgeClaw", never "delete".
- *  3. older, known        -> MIGRATE in place (edc_state_migrate.c): back up, prove the
- *                            backup opens, then one transaction per step.
- *  4. no version stamp    -> brand-new file: build the schema and stamp it.
- *
- * The third case is the one that matters to a user: before this existed, a schema bump
- * answered with "remove the file to recreate it", which is exactly how someone loses every
- * conversation they ever had. */
 static bool check_or_create_schema(sqlite3 *db)
 {
     const int version = query_int(db, "PRAGMA user_version", -1);
@@ -803,13 +562,9 @@ static bool check_or_create_schema(sqlite3 *db)
         return true;
     }
 
-    /* user_version == 0: a brand-new file (or one created outside this code). Build the
-     * schema and stamp the version. */
     if (!exec_sql(db, EDC_SCHEMA_SQL, "schema creation"))
         return false;
     {
-        /* Stamped from the macro, not a literal: a hardcoded number here would silently
-         * disagree with EDC_DB_VERSION the next time the schema changes (it did once). */
         char stamp[64];
         snprintf(stamp, sizeof(stamp), "PRAGMA user_version=%d", EDC_DB_VERSION);
         if (!exec_sql(db, stamp, "PRAGMA user_version"))
@@ -823,16 +578,13 @@ static bool check_or_create_schema(sqlite3 *db)
     return true;
 }
 
-/* ── Open / close ─────────────────────────────────────────────────────────── */
-
-/* Is the file this connection was opened on still the file at g_db_path? */
 static bool db_file_is_still_ours(void)
 {
     if (!g_db_path)
         return false;
     struct stat st;
     if (stat(g_db_path, &st) != 0)
-        return false; /* deleted underneath us */
+        return false;
 #ifndef _WIN32
     if (g_db_ino != 0 || g_db_dev != 0)
         return ((uint64_t)st.st_ino == g_db_ino) &&
@@ -841,7 +593,6 @@ static bool db_file_is_still_ours(void)
     return true;
 }
 
-/* Resolve the workspace a config names, or NULL. */
 static sds workspace_of(struct edc_config *cfg)
 {
     if (!cfg || !cfg->workspace || sdslen(cfg->workspace) == 0)
@@ -851,25 +602,15 @@ static sds workspace_of(struct edc_config *cfg)
 
 bool edc_state_store_open(struct edc_config *cfg)
 {
-    /* Already open: reuse it, unless the caller is asking about a different workspace or
-     * the file we hold has been replaced. Both are "start over" situations, and the
-     * handle is cheap to rebuild -- the expensive thing is the failed write that would
-     * have gone into an unlinked inode. */
     if (g_db)
     {
-        /* Reuse only when it is demonstrably still the same thing: the caller named the
-         * same workspace AND the file we hold is still the file at that path. Anything
-         * less -- a different workspace, or a workspace that was deleted or replaced
-         * underneath us -- must reopen, because writing into an unlinked inode would
-         * silently accumulate state nothing can ever read. */
         bool reuse = false;
         if (!cfg || !cfg->workspace || sdslen(cfg->workspace) == 0)
         {
-            reuse = true; /* no workspace named: keep what we have */
+            reuse = true;
         }
         else if (g_ws_raw && strcmp(cfg->workspace, g_ws_raw) == 0)
         {
-            /* Cheap path: same string, so only the file identity needs checking. */
             reuse = db_file_is_still_ours();
         }
         else
@@ -892,12 +633,6 @@ bool edc_state_store_open(struct edc_config *cfg)
         return false;
     }
 
-    /* Resolve the workspace FIRST and derive every database path from the resolved
-     * form: that is what stops a symlinked workspace from becoming an escape hatch, and
-     * it keeps the -wal/-shm checks looking at the real directory. */
-    /* Create the workspace BEFORE resolving it: realpath() needs the directory to exist,
-     * and a first run (or a test that wiped its workspace) legitimately has no directory
-     * yet. Failing here would make every save into a fresh workspace impossible. */
     {
         EdcError *mk_err = NULL;
         if (!edc_dir_create_with_parents(cfg->workspace, 0700, &mk_err))
@@ -910,8 +645,6 @@ bool edc_state_store_open(struct edc_config *cfg)
         }
         if (mk_err)
             edc_error_free(mk_err);
-        /* The database below is the session store: every conversation, every memory entry.
-         * Tighten the directory even when it already existed. */
         if (!edc_file_restrict_owner(cfg->workspace))
             log_warn("state_store: cannot restrict %s to its owner; the session database may be "
                      "readable by other local users",
@@ -942,8 +675,6 @@ bool edc_state_store_open(struct edc_config *cfg)
     g_ws_raw = sdsdup(cfg->workspace);
     sdsfree(ws);
 
-    /* Refuse the three files being symlinks BEFORE opening anything. -wal/-shm may not
-     * exist yet, which refuse_symlink treats as fine. */
     if (!refuse_symlink(g_db_path, "database"))
         goto fail;
     {
@@ -957,8 +688,6 @@ bool edc_state_store_open(struct edc_config *cfg)
             goto fail;
     }
 
-    /* Open the connection. Serialized threading (the library default) is fine: one writer
-     * thread, and SQLite serializes for us if a reader ever appears. */
     const int rc = sqlite3_open_v2(g_db_path, &g_db,
                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK)
@@ -968,23 +697,15 @@ bool edc_state_store_open(struct edc_config *cfg)
         goto fail;
     }
 
-    /* Restrict the database before anything is written to it. SQLite creates the file with
-     * the process umask (0644 under the common 022), and the directory being 0700 is the
-     * real boundary -- this is the second layer, for a database copied out of the workspace
-     * (backup, rsync, a support dump). */
     if (!edc_file_restrict_owner(g_db_path))
         log_warn("state_store: cannot restrict %s to its owner", g_db_path);
 
-    /* One process per workspace, then a corruption probe -- one statement each, see
-     * claim_exclusive(). */
     if (!claim_exclusive(g_db, g_db_path))
         goto fail;
 
     if (!apply_pragmas(g_db))
         goto fail;
 
-    /* -wal and -shm come into existence when WAL mode first writes, so they are tightened
-     * here rather than above; a missing file is not an error. */
     {
         sds wal = sdscatprintf(sdsempty(), "%s-wal", g_db_path);
         sds shm = sdscatprintf(sdsempty(), "%s-shm", g_db_path);
@@ -997,8 +718,6 @@ bool edc_state_store_open(struct edc_config *cfg)
     if (!check_or_create_schema(g_db))
         goto fail;
 
-    /* Remember which file this connection is writing to, so a later open() can tell
-     * whether the file was replaced underneath it (see db_file_is_still_ours). */
     {
         struct stat st;
         g_db_dev = 0;
@@ -1036,10 +755,6 @@ void edc_state_store_close(void)
 {
     if (g_db)
     {
-        /* Fold the WAL back into the database so a stopped process leaves one file (plus
-         * whatever a concurrent reader still needs). Cheap and it keeps `edgeclaw db`
-         * inspection honest. Failure is a warning, not an error: the data is committed
-         * either way. */
         char *err = NULL;
         const int rc = sqlite3_exec(g_db, "PRAGMA wal_checkpoint(TRUNCATE)", NULL, NULL, &err);
         if (rc != SQLITE_OK)
@@ -1104,19 +819,6 @@ int edc_state_store_pragma_int(const char *pragma_name)
     return query_int(g_db, sql, -1);
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
- *  Reading the serialized tree
- *
- *  flush() takes the tree edc_state_serialize() already produces and writes it into
- *  columns; load() builds that same tree back from the columns. Both directions share
- *  one vocabulary (the tree's key names), which is why neither has to know how an enum
- *  is spelled -- edc_task_life_name() and friends stay the only place that decides.
- *
- *  These helpers are all "read defensively": the tree is ours, but a row can hold a
- *  NULL where the serializer would have written a value, and a load must not crash on
- *  data a previous version wrote.
- * ══════════════════════════════════════════════════════════════════════════ */
-
 static void bind_str(sqlite3_stmt *st, int i, const char *s)
 {
     if (s && *s)
@@ -1130,8 +832,6 @@ static void bind_num(sqlite3_stmt *st, int i, double d)
     sqlite3_bind_int64(st, i, (sqlite3_int64)d);
 }
 
-/* A timestamp column from a display string ("%Y-%m-%d %H:%M:%S"). 0 = unknown, the
- * sentinel the C structs already use. */
 static sqlite3_int64 ts_from_display(const char *s)
 {
     time_t t = 0;
@@ -1147,18 +847,12 @@ static sds ts_to_display(sqlite3_int64 t)
     return edc_datetime_format((time_t)t);
 }
 
-/* Message JSON <-> columns. Defined next to the message read/write path further down; the
- * snapshot loader earlier in the file needs them too. */
 static char *msg_body_text(const cJSON *msg);
 static char *msg_payload_text(const cJSON *msg);
 static cJSON *msg_from_row(sqlite3_stmt *st, int base);
 
-/* The message columns, in the order msg_from_row() expects them. One list so the readers
- * cannot drift. Declared here because the snapshot loader below uses it too. */
 #define MSG_SELECT_COLS "body,id,role,ts,render,synthetic,payload,mid"
 
-/* Prepare, run to completion, finalize. On error the SQLite message is logged with the
- * statement's name so a failure names the table it happened in. */
 static bool run_stmt(sqlite3 *db, const char *sql, const char *what,
                      void (*binder)(sqlite3_stmt *, void *), void *ctx)
 {
@@ -1178,14 +872,6 @@ static bool run_stmt(sqlite3 *db, const char *sql, const char *what,
     return ok;
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
- *  flush: tree -> columns
- * ══════════════════════════════════════════════════════════════════════════ */
-
-/* NOTE ON "INSERT OR REPLACE": never use it on an ancestor of `messages`.
- * REPLACE deletes the conflicting row first, and ON DELETE CASCADE would take the whole
- * conversation with it. These are true upserts (ON CONFLICT ... DO UPDATE), which leave
- * the row -- and therefore its children -- in place. */
 static const char *INSERT_SESSION =
     "INSERT INTO sessions(session_id,name,created_at,last_active,workdir,active_task_id,"
     "foreground_group_id,next_completion_seq,updated_at) VALUES(?,?,?,?,?,?,?,?,?) "
@@ -1200,10 +886,6 @@ struct session_bind
     int64_t session_id;
 };
 
-/* Bind straight from the live struct. There is no intermediate document any more: the
- * previous version went struct -> cJSON (edc_state_serializer.c) -> sqlite3_bind_*, which
- * meant every field was written three times -- once in the struct, once in the serializer,
- * once here -- and a new field that missed one of the three disappeared silently. */
 static void bind_session(sqlite3_stmt *st, void *ctx)
 {
     struct session_bind *b = ctx;
@@ -1212,17 +894,10 @@ static void bind_session(sqlite3_stmt *st, void *ctx)
     bind_str(st, 2, (s->name && *s->name) ? s->name : "");
     sqlite3_bind_int64(st, 3, (sqlite3_int64)s->created_at);
     sqlite3_bind_int64(st, 4, (sqlite3_int64)s->last_active);
-    /* workdir is NOT NULL: an unbound session persists as '' and is pinned to the launch
-     * dir on load. bind_str() treats "" as NULL (it binds NULL for any empty string), which
-     * the constraint rejects, so bind a real zero-length TEXT directly for the unbound
-     * case. One unconditional bind covers both states: NULL -> "", path -> path. */
     {
         const char *wd = s->workdir ? s->workdir : "";
         sqlite3_bind_text(st, 5, wd, -1, SQLITE_TRANSIENT);
     }
-    /* INTEGER columns: a number bound as text is stored as text and reads back as 0 through
-     * sqlite3_column_int64, silently losing the pointer. NULL when there is none, which is
-     * what the tree used to leave behind. */
     if (s->active_task && s->active_task->task_id > 0)
         sqlite3_bind_int64(st, 6, (sqlite3_int64)s->active_task->task_id);
     else
@@ -1236,8 +911,6 @@ static void bind_session(sqlite3_stmt *st, void *ctx)
 }
 
 static const char *INSERT_GROUP =
-    /* `memory` is deliberately absent: that text is DB-only, written by fold landing via
-     * edc_state_store_group_memory_save(). A generic flush must never overwrite it. */
     "INSERT INTO groups(session_id,group_id,is_orphaned,is_archived,archived_at,idle_since,kind,fold_epoch,"
     "memory_created_at,memory_updated_at,memory_covers_to,fold_corpus_budget,"
     "fold_failure_state,fold_held,extract_summary_budget,ord) "
@@ -1270,7 +943,6 @@ static void bind_group(sqlite3_stmt *st, void *ctx)
     sqlite3_bind_int64(st, 5, (sqlite3_int64)g->archived_at);
     sqlite3_bind_int64(st, 6, (sqlite3_int64)g->idle_since);
     bind_str(st, 7, edc_task_group_kind_name(g->kind));
-    /* memory column intentionally not bound (DB-only text, see INSERT_GROUP). */
     bind_num(st, 8, (double)g->fold_epoch);
     bind_num(st, 9, (double)g->memory_created_at);
     bind_num(st, 10, (double)g->memory_updated_at);
@@ -1336,14 +1008,10 @@ static void bind_task(sqlite3_stmt *st, void *ctx)
     bind_str(st, i++, edc_task_life_name(t->life));
     bind_str(st, i++, edc_task_end_name(t->end));
     bind_str(st, i++, t->blocked_by);
-    /* Only meaningful when end == BLOCKED; NULL otherwise, exactly where the tree used to
-     * omit the key. The reader looks at this column only on that branch anyway. */
     if (t->end == EDC_END_BLOCKED)
         bind_str(st, i++, edc_task_end_name(t->blocked_end));
     else
         sqlite3_bind_null(st, i++);
-    /* NULL, not the string "NONE": every row already on disk has NULL for "no failure",
-     * and a column holding both spellings is a column whose "IS NULL" query lies. */
     if (t->fail != EDC_FAIL_NONE)
         bind_str(st, i++, edc_task_fail_name(t->fail));
     else
@@ -1352,10 +1020,6 @@ static void bind_task(sqlite3_stmt *st, void *ctx)
     sqlite3_bind_int(st, i++, t->is_background ? 1 : 0);
     sqlite3_bind_int(st, i++, t->tool_only ? 1 : 0);
     sqlite3_bind_int(st, i++, t->has_deferred_vars ? 1 : 0);
-    /* The column's default is 'curate' (lowercase) and every existing row spells it that
-     * way, while edc_task_memo_kind_name() answers "CURATE" because it is also a display
-     * spelling. Classify accepts either, so this is about not splitting the vocabulary in
-     * one column -- "WHERE memo_kind='curate'" has to keep meaning what it says. */
     bind_str(st, i++, t->memo_kind == EDC_MEMO_KIND_CURATE ? "curate"
                                                             : edc_task_memo_kind_name(t->memo_kind));
     bind_str(st, i++, edc_task_sink_name(t->sink));
@@ -1363,7 +1027,6 @@ static void bind_task(sqlite3_stmt *st, void *ctx)
         sqlite3_bind_int64(st, i++, (sqlite3_int64)t->sink_group->group_id);
     else
         sqlite3_bind_null(st, i++);
-    /* 0 = no cut; NULL in the column, so the reader treats both the same. */
     if (t->fold_cut_task_id > 0)
         sqlite3_bind_int64(st, i++, (sqlite3_int64)t->fold_cut_task_id);
     else
@@ -1376,7 +1039,6 @@ static void bind_task(sqlite3_stmt *st, void *ctx)
         sqlite3_bind_null(st, i++);
     bind_num(st, i++, (double)t->memo_cut_turn);
     bind_num(st, i++, (double)t->memo_cut_prefix);
-    /* 0 = not a fork; a 0 FK would point at no task, so the column stays NULL. */
     if (t->forked_from && t->forked_from->task_id > 0)
         sqlite3_bind_int64(st, i++, (sqlite3_int64)t->forked_from->task_id);
     else
@@ -1400,7 +1062,6 @@ static void bind_task(sqlite3_stmt *st, void *ctx)
     sqlite3_bind_int(st, i++, t->redirect_append ? 1 : 0);
     sqlite3_bind_int(st, i++, t->redirect_stderr_append ? 1 : 0);
     {
-        /* todos is an opaque JSON document: store its text, not a re-encode of it. */
         if (t->todos)
         {
             char *txt = cJSON_PrintUnformatted(t->todos);
@@ -1441,8 +1102,6 @@ static void bind_dep(sqlite3_stmt *st, void *ctx)
 static const char *INSERT_TOOL_CALL =
     "INSERT OR REPLACE INTO task_tool_calls(task_id,ord,call_id,name,args,status) VALUES(?,?,?,?,?,?)";
 
-/* The ledger is positionally keyed by (task_id, ord), so a removed record cannot be
- * expressed as an upsert: clear this task's rows before writing the current list. */
 static void bind_task_id(sqlite3_stmt *st, void *ctx)
 {
     sqlite3_bind_int64(st, 1, *(const int64_t *)ctx);
@@ -1479,9 +1138,6 @@ static const char *INSERT_TURN =
     "VALUES(?,?,?,?,?,?,?) "
     "ON CONFLICT(task_id,turn_ord) DO UPDATE SET folded_prefix=excluded.folded_prefix,"
     "memo_prefix=excluded.memo_prefix,is_active=excluded.is_active,"
-    /* msg_count/token_count are NOT taken from the snapshot: the rows are the truth and
-     * edc_msg_append keeps them current. Copying the snapshot value here would undo an
-     * append that happened between serialization and this upsert. */
     "msg_count=(SELECT count(*) FROM messages WHERE task_id=excluded.task_id "
     "           AND turn_ord=excluded.turn_ord),"
     "token_count=(SELECT coalesce(sum(tokens),0) FROM messages WHERE task_id=excluded.task_id "
@@ -1505,15 +1161,9 @@ static void bind_turn(sqlite3_stmt *st, void *ctx)
     bind_num(st, 4, (double)turn->memo_prefix);
     sqlite3_bind_int(st, 5, b->is_active);
 
-    /* Counts the runtime reads back. On the live path edc_msg_append keeps them current;
-     * INSERT_TURN recomputes both from the rows anyway (see its comment), so these two
-     * bindings are a formality -- but they are the shape of the insert. */
     sqlite3_bind_int(st, 6, turn->msg_count);
     sqlite3_bind_int64(st, 7, (sqlite3_int64)edc_turn_tokens_from((struct edc_turn *)turn, 0));
 }
-
-/* ── flush bookkeeping ──────────────────────────────────────────────────────
- * Small helpers for the "upsert, then remove what disappeared" shape of the flush. */
 
 static bool mark_seen_group(int64_t group_id)
 {
@@ -1539,10 +1189,6 @@ static bool mark_seen_task(int64_t task_id)
     return ok;
 }
 
-/* The memory's two tables need the same treatment as tasks and groups: the session memory
- * removes rows in RAM only -- `edc_session_memory_delete` drops an entry for real and
- * `edc_session_memory_trim_events` drops old events -- so without a seen-set the next load
- * would resurrect them. (That was a real bug: the flush only ever inserted.) */
 static bool mark_seen_memo_entry(const char *entry_id)
 {
     sqlite3_stmt *st = NULL;
@@ -1567,14 +1213,12 @@ static bool mark_seen_memo_event(uint64_t seq)
     return ok;
 }
 
-/* Write one tracked-file list. |at| is the module's read-only accessor, so the caller does
- * not need to know how many entries there are beyond the count it passes. */
 static bool bind_fold_files(sqlite3 *db, int64_t session_id, int64_t group_id, const char *kind,
                             const struct edc_fold_files *files, size_t count,
                             const char *(*at)(const struct edc_fold_files *, size_t))
 {
     if (!count)
-        return true; /* an empty list writes nothing; the delete already cleared the group */
+        return true;
 
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db,
@@ -1616,9 +1260,6 @@ static bool delete_group_fold_files(int64_t session_id, int64_t group_id)
     return ok;
 }
 
-/* Turns at or beyond |keep| no longer exist for this task: drop them. Their messages go
- * with them through the cascade, which is correct -- a turn that was removed has no
- * conversation left to keep. */
 static bool delete_turns_from(int64_t task_id, int keep)
 {
     sqlite3_stmt *st = NULL;
@@ -1632,13 +1273,8 @@ static bool delete_turns_from(int64_t task_id, int keep)
     return ok;
 }
 
-/* Everything that was in the database but is not in this snapshot. Runs LAST, inside the
- * transaction, and only inside the session being flushed. `memo_flushed` gates the memory
- * tables: without a memory in hand their seen-sets are empty, and "not seen" would then mean
- * "delete everything" instead of "nothing was checked". */
 static bool delete_stale(int64_t session_id, bool memo_flushed)
 {
-    /* Tasks and groups removed from the session. Cascades clean their turns/messages. */
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(g_db,
                            "DELETE FROM tasks WHERE session_id=? AND task_id NOT IN "
@@ -1663,8 +1299,6 @@ static bool delete_stale(int64_t session_id, bool memo_flushed)
     if (!ok || !memo_flushed)
         return ok;
 
-    /* The memory's two tables: an entry deleted for real and an event trimmed away leave the
-     * RAM tables but, without this, stayed in the database and came back on the next load. */
     st = NULL;
     if (sqlite3_prepare_v2(g_db,
                            "DELETE FROM memo_entries WHERE session_id=? AND entry_id NOT IN "
@@ -1689,22 +1323,17 @@ static bool delete_stale(int64_t session_id, bool memo_flushed)
     return ok;
 }
 
-/* Write one turn (its row plus its messages) for |task_id|. */
 static bool flush_turn(sqlite3 *db, int64_t task_id, int turn_ord, const struct edc_turn *turn,
                       int is_active)
 {
     struct turn_bind tb = {task_id, turn_ord, turn, is_active};
-    /* No message loop any more: a turn's messages are already rows (edc_msg_append), and the
-     * snapshot never carried them. The loop that used to be here read a "messages" key that
-     * nothing ever wrote. */
     return run_stmt(db, INSERT_TURN, "turn", bind_turn, &tb);
 }
 
-/* Write one task and everything hanging off it. */
 static bool flush_task(sqlite3 *db, int64_t session_id, const struct edc_task *t, int ord)
 {
     if (!t || t->task_id <= 0)
-        return true; /* nothing to key on: skip rather than fail the whole flush */
+        return true;
 
     struct task_bind tb = {t, session_id, ord};
     if (!run_stmt(db, INSERT_TASK, "task", bind_task, &tb))
@@ -1712,7 +1341,6 @@ static bool flush_task(sqlite3 *db, int64_t session_id, const struct edc_task *t
     if (!mark_seen_task(t->task_id))
         return false;
 
-    /* deps (outgoing edges) */
     {
         int i = 0;
         for (const struct edc_task_dep *d = t->deps; d; d = d->next)
@@ -1723,12 +1351,6 @@ static bool flush_task(sqlite3 *db, int64_t session_id, const struct edc_task *t
         }
     }
 
-    /* the incomplete-tool-call ledger. Replace the whole list, not just the rows
-     * still present: tool_done() removes a record as soon as its result lands, and
-     * an INSERT-only flush leaves the old `executing` row behind. On the next load
-     * that row comes back as an unfinished tool, redispatch rebuilds 0 requests and
-     * every resume fails with "no toolbox port" (task 549). ord is the list position,
-     * so a shortened list must also drop the tail. */
     {
         int64_t tid = t->task_id;
         if (!run_stmt(db, "DELETE FROM task_tool_calls WHERE task_id=?", "tool_call clear", bind_task_id, &tid))
@@ -1742,8 +1364,6 @@ static bool flush_task(sqlite3 *db, int64_t session_id, const struct edc_task *t
         }
     }
 
-    /* committed turns, then the in-flight one at the tail (so (task_id, turn_ord) stays
-     * unique). */
     int turn_ord = 0;
     for (size_t qi = t->turns.head; qi < t->turns.tail; qi++)
     {
@@ -1758,8 +1378,6 @@ static bool flush_task(sqlite3 *db, int64_t session_id, const struct edc_task *t
         turn_ord++;
     }
 
-    /* Turns past the end no longer exist (a revert shortened the conversation). Dropping
-     * them takes their message rows with them, which is the intent. */
     return delete_turns_from(t->task_id, turn_ord);
 }
 
@@ -1768,7 +1386,6 @@ static bool flush_memo(sqlite3 *db, int64_t session_id, const struct edc_session
     if (!memo)
         return true;
 
-    /* The three counters live on the session row. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(db,
@@ -1814,9 +1431,6 @@ static bool flush_memo(sqlite3 *db, int64_t session_id, const struct edc_session
         const struct edc_memo_entry *e = &memo->entries[i];
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(db,
-                               /* detail is DB-only, written by edc_state_store_memo_detail_save.
-                                * Use ON CONFLICT DO UPDATE (NOT REPLACE, which would reset
-                                * unmentioned columns) and never touch detail here. */
                                "INSERT INTO memo_entries(session_id,entry_id,title,"
                                "summary,sources,proposed_by,created_seq,updated_seq,"
                                "created_at,updated_at,superseded,get_count,search_count) "
@@ -1853,8 +1467,6 @@ static bool flush_memo(sqlite3 *db, int64_t session_id, const struct edc_session
     return true;
 }
 
-/* Pages the pager has written since the connection opened (WAL mode: pages appended to
- * the -wal). Cumulative; the caller subtracts. Returns -1 when not measurable. */
 static int64_t pages_written_now(int64_t *page_size_out)
 {
     int cur = 0, hiwtr = 0;
@@ -1887,8 +1499,6 @@ bool edc_state_store_flush_measured(struct edc_session *session, struct edc_sche
     if (!g_db || !session || session->session_id <= 0)
         return false;
 
-    /* Sampled before BEGIN: the page counter and the change counter must bracket the whole
-     * transaction, including the serialize that this function does first. */
     int64_t page_size = 0;
     const int64_t pages_before = out ? pages_written_now(&page_size) : -1;
     const int rows_before = out ? sqlite3_total_changes(g_db) : 0;
@@ -1905,16 +1515,7 @@ bool edc_state_store_flush_measured(struct edc_session *session, struct edc_sche
     if (!exec_sql(g_db, "PRAGMA defer_foreign_keys=ON", "flush defer_foreign_keys"))
         goto rollback;
 
-    /* This used to be "DELETE FROM sessions WHERE session_id=?" -- one cascade that took
-     * groups, tasks, turns, MESSAGES, deps, tool calls and fold files with it, then
-     * re-inserted everything from the snapshot. Messages are no longer in the snapshot
-     * (they are written a row at a time by edc_msg_append), so the delete would now wipe
-     * the conversation. What follows instead is an UPSERT of every ancestor plus a
-     * precise cleanup of the rows that genuinely disappeared. */
     {
-        /* Seen-sets, so "not present in the snapshot any more" can be answered in SQL
-         * without building an IN () list in C. TEMP tables live for the connection and
-         * are emptied here, not re-created. */
         if (!exec_sql(g_db,
                       "CREATE TEMP TABLE IF NOT EXISTS flush_seen_group(group_id INTEGER PRIMARY KEY);"
                       "CREATE TEMP TABLE IF NOT EXISTS flush_seen_task(task_id INTEGER PRIMARY KEY);"
@@ -1934,8 +1535,6 @@ bool edc_state_store_flush_measured(struct edc_session *session, struct edc_sche
             goto rollback;
     }
 
-    /* Walk the tree itself. The order is the session's own member order, which is the order
-     * the list was built in, so a reload reproduces the same sequence. */
     {
         struct edc_task_group *g;
         int ord = 0;
@@ -1946,15 +1545,9 @@ bool edc_state_store_flush_measured(struct edc_session *session, struct edc_sche
                 goto rollback;
             if (!mark_seen_group(g->group_id))
                 goto rollback;
-            /* The tracked-file rows are replaced wholesale: a path dropped from the group
-             * must not survive as a stale row. They are not an ancestor of anything. */
             if (!delete_group_fold_files(session_id, g->group_id))
                 goto rollback;
 
-            /* Two lists, two kinds, each numbered from 0 -- the order is the list order.
-             * Written through edc_fold_files_*() so this file does not carry a second copy of
-             * how the lists are shaped; the first version read them as one flat array, which
-             * is why this table was empty for its whole life. */
             if (g->fold_files &&
                 !bind_fold_files(g_db, session_id, g->group_id, "modified", g->fold_files,
                                  edc_fold_files_modified_count(g->fold_files),
@@ -1969,9 +1562,6 @@ bool edc_state_store_flush_measured(struct edc_session *session, struct edc_sche
     }
 
     {
-        /* ONE counter for the whole session, not one per group: `tasks.ord` is read back as
-         * "ORDER BY group_id, ord", so a per-group counter would renumber every group after
-         * the first and rewrite rows that did not change. */
         struct edc_task_group *g;
         int ord = 0;
         DL_FOREACH(session->groups, g)
@@ -2014,28 +1604,19 @@ done:
 
 bool edc_state_store_flush(struct edc_session *session, struct edc_scheduler *sched)
 {
-    /* The cost measurement costs two stat() calls, so it is off unless asked for. */
     return edc_state_store_flush_measured(session, sched, NULL);
 }
-
-/* ══════════════════════════════════════════════════════════════════════════
- *  load: columns -> tree -> edc_state_deserialize
- * ══════════════════════════════════════════════════════════════════════════ */
 
 static const char *col_str(sqlite3_stmt *st, int i)
 {
     return sqlite3_column_type(st, i) == SQLITE_NULL ? NULL : (const char *)sqlite3_column_text(st, i);
 }
 
-/* ── one task, with its child collections ─────────────────────────────────── */
-
 struct load_task_ctx
 {
     cJSON *task;
 };
 
-/* The task columns, in the order `edc_state_store_load` reads them by index. Kept in one
- * place so the SELECT and the index arithmetic in load() cannot drift silently. */
 static const char *SELECT_TASK_COLS =
     "task_id,group_id,session_id,description,raw_input,step,life,end_state,blocked_by,"
     "blocked_end,fail,is_group_leader,bg,tool_only,deferred_vars,memo_kind,sink,sink_group_id,"
@@ -2055,16 +1636,6 @@ static bool session_exists(int64_t session_id)
     sqlite3_finalize(st);
     return found;
 }
-
-/* ══════════════════════════════════════════════════════════════════════════
- *  load: rows -> live structs, directly
- *
- *  This used to assemble a cJSON document from the columns and hand it to
- *  edc_state_deserialize(), which mapped every field a second time (columns -> JSON ->
- *  struct) and kept the restart rules somewhere other than the store that owns the data.
- *  What the document was really carrying is the ORDER of the steps below and their
- *  normalization; both are kept, the document is not.
- * ══════════════════════════════════════════════════════════════════════════ */
 
 struct load_task_slot
 {
@@ -2164,10 +1735,6 @@ static int64_t col_i64(sqlite3_stmt *st, int i)
     return sqlite3_column_type(st, i) == SQLITE_NULL ? 0 : sqlite3_column_int64(st, i);
 }
 
-/* Detach |task| from every group's member list, so a task that two groups both claim ends up
- * in exactly one. The member chain runs on `group_next` (not `next`) -- scanning with the
- * wrong field silently does nothing, which is how the same object once ended up on two lists
- * and got freed twice. */
 static void load_detach_from_groups(struct edc_session *session, struct edc_task *task, int64_t task_id,
                                    struct edc_task_group *only_group)
 {
@@ -2178,11 +1745,6 @@ static void load_detach_from_groups(struct edc_session *session, struct edc_task
     {
         if (only_group && g != only_group)
             continue;
-        /* Do the unlink by hand: LL_DELETE2 (UTLIST_RS variant) rewrites
-         * g->members while walking, which corrupts a concurrent
-         * LL_FOREACH2 over the same head. Keeping prev/next explicit also
-         * guarantees the task really leaves this group, so it cannot be
-         * attached to two groups and freed twice at teardown. */
         struct edc_task *prev = NULL;
         struct edc_task *t = g->members;
         while (t && t != task)
@@ -2197,7 +1759,7 @@ static void load_detach_from_groups(struct edc_session *session, struct edc_task
             else
                 g->members = task->group_next;
             task->group_next = NULL;
-            task->group = NULL; /* add_task() uses this as its "already a member" test */
+            task->group = NULL;
             if (g->member_count > 0)
                 g->member_count--;
             log_warn("load: task %" PRId64 " detached from group %" PRId64 " (a task belongs to one group only)",
@@ -2206,14 +1768,6 @@ static void load_detach_from_groups(struct edc_session *session, struct edc_task
     }
 }
 
-/* Final reconciliation of the dependency graph.
- *
- * The runtime fires cancel/complete events in time order; rows have no such order, so
- * replaying them one by one would leave states the running process never had. This converges
- * once, and it also mirrors a cascade the rows may not have recorded (a source that ended
- * without producing takes its dependent with it -- the source's end can be newer than the
- * last save). BARRIER and UNLESS both RELEASE instead: an order satisfied, or a source that
- * did not succeed, is exactly why those two exist. */
 static void load_reconcile_deps(struct edc_task **tasks, size_t count)
 {
     for (size_t i = 0; i < count; i++)
@@ -2232,14 +1786,10 @@ static void load_reconcile_deps(struct edc_task **tasks, size_t count)
                 if (edc_task_is_cancelled(dep->source))
                     edc_task_on_dep_cancelled(task, dep->source);
                 else
-                    /* ERROR and INTERRUPTED: the loop did not finish the source, and an
-                     * interrupt is a manufactured error -- both cascade as a failure. */
                     edc_task_on_dep_failed(task, dep->source);
             }
             else if (edc_task_is_completed(dep->source) && dep->type == TASK_DEP_UNLESS)
             {
-                /* The inverse rule needs the same mirror: the source DID produce, so a `||`
-                 * dependent must be skipped even though the rows still say the edge is out. */
                 edc_task_on_dep_completed(task, dep->source);
             }
         }
@@ -2267,9 +1817,8 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
 
     const int64_t session_id = session->session_id;
     if (!session_exists(session_id))
-        return false; /* a brand-new session: nothing on disk, not a failure */
+        return false;
 
-    /* The loader BUILDS the tree; it does not merge into whatever the session carried. */
     session->groups = NULL;
     session->active_task = NULL;
     session->foreground_group = NULL;
@@ -2282,7 +1831,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
     int64_t foreground_group_id = 0;
     bool ok = false;
 
-    /* ── 1. the session row ─────────────────────────────────────────────── */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -2310,8 +1858,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         foreground_group_id = col_i64(st, 5);
         session->next_completion_seq = (uint32_t)col_i64(st, 6);
 
-        /* Through the API, so the sandbox grant happens with it. A path that no longer
-         * resolves leaves the session unbound rather than failing the whole load. */
         const char *workdir = col_str(st, 3);
         if (workdir && *workdir)
         {
@@ -2326,15 +1872,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         }
         else
         {
-            /* A session created before workdir binding existed has no stored directory.
-             * Pin it to the directory we are launched from ONCE, so it stops following
-             * edc_cwd() on every start. The normal exit flush (this session is about to be
-             * marked state_loaded) writes the binding back, making it stable thereafter.
-             * A session explicitly unbound via set_workdir(NULL) is indistinguishable here
-             * from a legacy one, but re-binding it is the documented default anyway. */
-            /* set_workdir resolves and validates the path itself: an unreadable cwd
-             * ("") simply fails the bind and leaves the session unbound, which is the
-             * same outcome the old length guard produced -- no separate guard needed. */
             sds cwd = edc_cwd();
             EdcError *werr = NULL;
             if (!edc_session_set_workdir(session, cwd, &werr))
@@ -2346,7 +1883,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
             sdsfree(cwd);
         }
 
-        /* Session memory: a fresh table carrying the stored counters. */
         edc_session_memory_free(session->memo);
         session->memo = edc_session_memory_new();
         if (!session->memo)
@@ -2361,18 +1897,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         sqlite3_finalize(st);
     }
 
-    /* ── 2. tasks ────────────────────────────────────────────────────────
-     *
-     * The restart rules, and why they are exactly these:
-     *
-     *   - `step` is kept VERBATIM. It says where the task was, and resume has to know.
-     *   - `life` converges: nothing runs after a restart, so ALIVE becomes INTERRUPTED --
-     *     except a fold/curation task, which goes back to READY so the end-of-message scan
-     *     redispatch it (it keeps its active_turn, sink group and cut).
-     *   - `end` NONE is derived from `life`: a CANCELLED task is treated as the user's stop
-     *     and an ERROR one as its own failure, never a cascade -- auto-releasing on a guess
-     *     is what this axis exists to prevent.
-     */
     {
         char sql[1024];
         snprintf(sql, sizeof(sql), "SELECT %s FROM tasks WHERE session_id=? ORDER BY task_id",
@@ -2454,7 +1978,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
             task->last_hist_len = (int)col_i64(st, 34);
             task->last_turn_len = (int)col_i64(st, 35);
             task->memo_seen_seq = (uint64_t)col_i64(st, 36);
-            /* v8: the catalogue flag is its own column now, not `memo_seen_seq == 0`. */
             task->memo_baseline_done = sqlite3_column_int(st, 37) != 0;
             task->last_prefix_tokens = (uint64_t)col_i64(st, 38);
             {
@@ -2496,8 +2019,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         sqlite3_finalize(st);
     }
 
-    /* ── 3. fork chains ─────────────────────────────────────────────────
-     * A parent pointer, so it only needs the tasks to exist. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -2517,13 +2038,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         sqlite3_finalize(st);
     }
 
-    /* ── 4. groups ──────────────────────────────────────────────────────
-     *
-     * The leader IS the task whose id equals group_id. An ORPHANED group has no such task
-     * (its ex-leader belongs to no group any more, so it was not written), and then the
-     * first member stands in -- but the group keeps the id from its own row. Deriving the id
-     * from whichever task we fell back to would silently rename the group, and every message
-     * row keyed on the old id would point at a group that no longer answers to it. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db, "SELECT group_id,is_orphaned,is_archived,archived_at,idle_since,kind,memory,fold_epoch,"
@@ -2541,7 +2055,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
             struct edc_task *leader = load_task_get(task_map, group_id);
             if (!leader && is_orph)
             {
-                /* The first member, in the stored order. */
                 sqlite3_stmt *m = NULL;
                 if (sqlite3_prepare_v2(g_db,
                                        "SELECT task_id FROM tasks WHERE session_id=? AND group_id=? "
@@ -2561,7 +2074,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
                 continue;
             }
 
-            /* One task, one group: detach it from any other before attaching. */
             load_detach_from_groups(session, leader, leader->task_id, NULL);
 
             struct edc_task_group *group = edc_task_group_new(leader);
@@ -2577,18 +2089,11 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
             }
             if (is_orph)
                 group->is_orphaned = true;
-            /* v17: load the retirement flags directly (never through the setter -- that
-             * would stamp a fresh clock and lose the persisted archived_at). */
             group->is_archived = sqlite3_column_int(st, 2) != 0;
             group->archived_at = (uint64_t)col_i64(st, 3);
-            /* Persisted idle clock. edc_task_group_new() and the add_task() calls below
-             * re-stamp idle_since with `now`; restore the saved value AFTER members are
-             * attached (see just before add_group) so a restart does not reset --idle. */
             const time_t saved_idle_since = (time_t)col_i64(st, 4);
             group->kind = edc_task_group_classify_kind(col_str(st, 5));
             {
-                /* The summary text is DB-only, not resident. Recompute the cheap token
-                 * estimate once at load so request-side estimation never reads the text. */
                 const char *mem = col_str(st, 6);
                 group->memory_tokens = mem ? edc_token_estimate_text(mem) : 0;
             }
@@ -2601,7 +2106,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
             group->fold_held = sqlite3_column_int(st, 13) != 0;
             group->extract_summary_budget = col_i64(st, 14);
 
-            /* members, in the stored order; the leader is already on the list */
             {
                 sqlite3_stmt *m = NULL;
                 if (sqlite3_prepare_v2(g_db, "SELECT task_id FROM tasks WHERE session_id=? AND "
@@ -2617,10 +2121,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
                         struct edc_task *mt = load_task_get(task_map, mid);
                         if (!mt)
                             continue;
-                        /* Detach from EVERY group, including the one we are
-                         * about to attach to: a task already on a stale chain
-                         * must be unlinked before add_task() appends it, or
-                         * it ends up on two lists and is freed twice. */
                         load_detach_from_groups(session, mt, mid, NULL);
                         edc_task_group_add_task(group, mt);
                     }
@@ -2628,11 +2128,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
                 sqlite3_finalize(m);
             }
 
-            /* The tracked-file lists, in the order they were written. Restored through
-             * edc_fold_files_add_*(), not by filling the arrays here: the module owns what
-             * "read" and "modified" mean (a path edited after being read belongs ONLY in
-             * modified), and a second copy of that rule is how the persistence layer got the
-             * shape wrong in the first place. */
             {
                 sqlite3_stmt *f = NULL;
                 if (sqlite3_prepare_v2(g_db,
@@ -2659,10 +2154,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
                 sqlite3_finalize(f);
             }
 
-            /* Restore the persisted idle clock AFTER all add_task() calls: each one ran
-             * refresh_busy(now), which would otherwise overwrite it. A group whose saved
-             * stamp is 0 was busy at flush time -- keep the derived 0 only if it is still
-             * busy now; otherwise let refresh_busy's fresh stamp stand. */
             group->idle_since = saved_idle_since;
 
             edc_session_add_group(session, group);
@@ -2671,7 +2162,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         sqlite3_finalize(st);
     }
 
-    /* ── 5. a fold task's sink group is a pointer; the row carries its id ──── */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -2689,11 +2179,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         sqlite3_finalize(st);
     }
 
-    /* ── 6. dependency edges ────────────────────────────────────────────
-     *
-     * A source in another session is not in our map. It is recorded as a PENDING edge for
-     * the app-level reconcile instead of being dropped: without it the target's deps_total
-     * would omit the dependency and it could be resumed before the source completes. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -2746,7 +2231,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
 
     load_reconcile_deps(tasks, task_count);
 
-    /* ── 7. the resume ledger ───────────────────────────────────────────── */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -2770,10 +2254,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
                     rec->status = (status && strcmp(status, "executing") == 0) ? TOOL_CALL_EXECUTING
                                                                               : TOOL_CALL_PENDING;
                 }
-                /* edc_task_tool_call_add duplicates args into the record; the parsed
-                 * tree we handed in stays owned by US and must be freed on BOTH paths
-                 * (the old code only freed it when the add failed, leaking one cJSON
-                 * tree per restored tool call -- 597 of them in the original DHAT run). */
                 if (parsed)
                     cJSON_Delete(parsed);
             }
@@ -2781,10 +2261,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         sqlite3_finalize(st);
     }
 
-    /* ── 8. turns ───────────────────────────────────────────────────────
-     * The ordinal IS the storage key the message rows were written under, so it is taken
-     * from the row rather than re-derived. is_active marks the in-flight turn, which hangs
-     * off the task as active_turn instead of the queue. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -2815,20 +2291,15 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
         sqlite3_finalize(st);
     }
 
-    /* ── 9. the session's pointers ──────────────────────────────────────── */
     session->active_task = load_task_get(task_map, active_task_id);
-    /* The foreground group is a session attribute; the scheduler keeps no copy, so there is
-     * no "current view" to restore here. */
     session->foreground_group = load_group_get(group_map, foreground_group_id);
 
-    /* ── 10. the derived view, built the same way every other path builds it ── */
     {
         struct edc_task_group *g;
         DL_FOREACH(session->groups, g)
             edc_task_group_rebuild_history(g);
     }
 
-    /* ── 11. session memory rows ────────────────────────────────────────── */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db, "SELECT seq,ts,entry_id,kind,title,summary,changed FROM memo_events "
@@ -2845,7 +2316,6 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
     }
     {
         sqlite3_stmt *st = NULL;
-        /* detail is DB-only: the resident index load does not fetch it. */
         if (sqlite3_prepare_v2(g_db, "SELECT entry_id,title,summary,sources,proposed_by,"
                                      "created_seq,updated_seq,created_at,updated_at,get_count,search_count,superseded "
                                      "FROM memo_entries WHERE session_id=? ORDER BY entry_id",
@@ -2857,8 +2327,8 @@ bool edc_state_store_load(struct edc_session *session, struct edc_scheduler *sch
                                                  col_str(st, 2), col_str(st, 3), col_str(st, 4),
                                                  (uint64_t)col_i64(st, 5), (uint64_t)col_i64(st, 6),
                                                  (uint64_t)col_i64(st, 7), (uint64_t)col_i64(st, 8),
-                                                 (uint64_t)col_i64(st, 9),   /* get_count */
-                                                 (uint64_t)col_i64(st, 10),  /* search_count */
+                                                 (uint64_t)col_i64(st, 9),
+                                                 (uint64_t)col_i64(st, 10),
                                                  sqlite3_column_int(st, 11) != 0);
         }
         sqlite3_finalize(st);
@@ -2874,8 +2344,6 @@ done:
         log_error("state_store: load failed for %s", edc_id_str(session_id));
     return ok;
 }
-
-/* ── Large-text fields kept only in the DB (see header) ───────────────────────── */
 
 sds edc_state_store_group_memory_load(int64_t session_id, int64_t group_id,
                                       uint64_t *out_created_at, uint64_t *out_updated_at,
@@ -2911,9 +2379,6 @@ bool edc_state_store_group_memory_save(int64_t session_id, int64_t group_id, con
 {
     if (!g_db || session_id <= 0 || group_id <= 0 || !body)
         return false;
-    /* Ensure the parent rows exist (a fold/test may save memory before the first flush).
-     * INSERT OR IGNORE is a no-op once the normal flush has written them; the defaults on
-     * every other column make these minimal rows valid placeholders. */
     {
         sqlite3_stmt *se = NULL;
         if (sqlite3_prepare_v2(g_db, "INSERT OR IGNORE INTO sessions(session_id,name,workdir,updated_at) "
@@ -2973,8 +2438,6 @@ bool edc_state_store_memo_detail_save(int64_t session_id, const char *entry_id, 
 {
     if (!g_db || session_id <= 0 || !entry_id || !*entry_id)
         return false;
-    /* The entry row may not have been flushed yet (a write tool creates the in-memory
-     * entry then saves its detail immediately). Ensure parent + row exist. */
     {
         sqlite3_stmt *se = NULL;
         if (sqlite3_prepare_v2(g_db, "INSERT OR IGNORE INTO sessions(session_id,name,workdir,updated_at) "
@@ -3018,10 +2481,6 @@ bool edc_state_store_insert_task_new(int64_t session_id, int64_t group_id, int64
 
     int64_t id = 0;
     {
-        /* The session row must exist first: tasks.session_id references it, and
-         * foreign_keys is ON. INSERT OR IGNORE because a live session is usually already
-         * there (the flush creates it); this only covers the very first task of a workspace
-         * or a task created before its session was ever persisted. */
         sqlite3_stmt *st = NULL;
         bool ok = false;
         if (sqlite3_prepare_v2(g_db,
@@ -3030,9 +2489,6 @@ bool edc_state_store_insert_task_new(int64_t session_id, int64_t group_id, int64
                                -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_int64(st, 1, (sqlite3_int64)session_id);
-            /* name: a placeholder here; the real name arrives with the metadata flush.
-             * An id renders one way (edc_id_str), which is the same fallback
-             * edc_session_new_with_workdir uses for an unnamed session. */
             bind_str(st, 2, edc_id_str(session_id));
             sqlite3_bind_int64(st, 3, (sqlite3_int64)time(NULL));
             ok = sqlite3_step(st) == SQLITE_DONE;
@@ -3048,8 +2504,6 @@ bool edc_state_store_insert_task_new(int64_t session_id, int64_t group_id, int64
     {
         sqlite3_stmt *st = NULL;
         bool ok = false;
-        /* group_id starts at 0: a task that leads its own group cannot know it before the
-         * row exists. The second statement closes that window inside the same transaction. */
         if (sqlite3_prepare_v2(g_db,
                                "INSERT INTO tasks(session_id,group_id,updated_at) VALUES(?,0,?)",
                                -1, &st, NULL) == SQLITE_OK)
@@ -3101,8 +2555,6 @@ bool edc_state_store_has_session(int64_t session_id)
         return false;
     return session_exists(session_id);
 }
-
-/* ── The session list, and which one is active ─────────────────────────────── */
 
 void edc_session_rows_free(struct edc_session_row *rows, int n)
 {
@@ -3179,9 +2631,6 @@ bool edc_state_store_set_active_session(int64_t session_id)
     if (!g_db || session_id <= 0)
         return false;
 
-    /* Clear-then-set in one transaction: the partial unique index rejects the moment two
-     * rows carry is_active=1, so the two statements cannot be allowed to straddle a commit
-     * that another reader could see. */
     if (!exec_sql(g_db, "BEGIN IMMEDIATE", "set_active BEGIN"))
         return false;
     if (!exec_sql(g_db, "UPDATE sessions SET is_active=0 WHERE is_active<>0", "set_active clear"))
@@ -3251,7 +2700,6 @@ bool edc_state_store_ensure_session(int64_t session_id, const char *name, uint64
         return false;
     sqlite3_bind_int64(st, 1, (sqlite3_int64)session_id);
     {
-        /* A session with no name shows its id, which is a number now. */
         char idbuf[32];
         snprintf(idbuf, sizeof(idbuf), "%" PRId64, session_id);
         bind_str(st, 2, (name && *name) ? name : idbuf);
@@ -3277,23 +2725,6 @@ bool edc_state_store_delete_session(int64_t session_id)
     return ok;
 }
 
-/* ── message JSON <-> columns ────────────────────────────────────────────────
- *
- * A message in the C world is ONE cJSON object with everything in it: wire fields plus the
- * metadata the store keeps separately (id, ts, render, mid, payload, synthetic). In the
- * database those metadata fields are columns and `body` holds the rest, so every write
- * splits the object and every read merges it back.
- *
- * The split is defined by a NAME LIST, not by a wire allowlist: anything the store does not
- * know stays in `body` and therefore survives a round trip untouched. That is what lets a
- * provider field we have never heard of (reasoning_content today, something else tomorrow)
- * ride along without a schema change.
- *
- * `role` is on the list even though it IS a wire field: it also has a column (queries filter
- * on it), and a value stored in two places is a value that will eventually disagree. The
- * column wins on read, so keeping the copy inside `body` would buy nothing but a chance for
- * the two to drift -- exactly the mistake v3 exists to undo.
- */
 static const char *const kStoreOnlyMsgKeys[] = {"id",     "ts",    "render", "mid",
                                                 "payload", "synthetic", "role", NULL};
 
@@ -3307,13 +2738,11 @@ static bool msg_key_is_store_only(const char *k)
     return false;
 }
 
-/* Serialize the message WITHOUT its store-only keys. Caller frees with cJSON_free. */
 static char *msg_body_text(const cJSON *msg)
 {
     cJSON *copy = cJSON_Duplicate((cJSON *)msg, 1);
     if (!copy)
         return NULL;
-    /* Collect first, delete after: mutating the list while iterating it skips children. */
     sds drop = sdsempty();
     const cJSON *child = NULL;
     cJSON_ArrayForEach(child, copy)
@@ -3334,7 +2763,6 @@ static char *msg_body_text(const cJSON *msg)
     return txt;
 }
 
-/* The payload map as text (NULL when absent). */
 static char *msg_payload_text(const cJSON *msg)
 {
     cJSON *p = cJSON_GetObjectItem((cJSON *)msg, "payload");
@@ -3343,8 +2771,6 @@ static char *msg_payload_text(const cJSON *msg)
     return cJSON_PrintUnformatted(p);
 }
 
-/* Rebuild the full message object from a row: body first, then the metadata columns, which
- * take precedence (they are the ones the runtime reads back). */
 static cJSON *msg_from_columns(const char *body, const char *id, const char *role, int64_t ts,
                                const char *render, int64_t synthetic, const char *payload,
                                const char *mid){
@@ -3400,8 +2826,6 @@ static cJSON *msg_from_columns(const char *body, const char *id, const char *rol
     return msg;
 }
 
-/* Build one message from the row the statement is positioned on (column order: see
- * MSG_SELECT_COLS). */
 static cJSON *msg_from_row(sqlite3_stmt *st, int base)
 {
     return msg_from_columns(col_str(st, base + 0), col_str(st, base + 1), col_str(st, base + 2),
@@ -3410,28 +2834,15 @@ static cJSON *msg_from_row(sqlite3_stmt *st, int base)
                             col_str(st, base + 7));
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
- *  Message rows: the runtime read/write path
- *
- *  These are deliberately NOT built on edc_state_serialize(): that function exists to
- *  produce a whole-session snapshot, and using it here is exactly what this stage
- *  removes. A message is a row; appending one is one INSERT.
- * ══════════════════════════════════════════════════════════════════════════ */
-
 bool edc_state_ensure_turn(int64_t session_id, int64_t group_id, int64_t task_id,
                            int turn_ord)
 {
     if (!g_db || task_id <= 0)
         return false;
-    /* A turn built without a session (tests, and any caller that only carries a task id)
-     * still needs an ancestor row for the FK chain. One shared placeholder keeps that
-     * possible without pretending it is a real session; production always passes one. */
     if (session_id <= 0)
         session_id = EDC_SESSION_ID_PLACEHOLDER;
 
     static const char *const steps[] = {
-        /* Column list and defaults match the DDL: only NOT NULL columns are given a value,
-         * everything else keeps its default until the metadata flush fills it in. */
         "INSERT OR IGNORE INTO sessions(session_id,name,workdir,updated_at) VALUES(?,'','',0)",
         "INSERT OR IGNORE INTO groups(session_id,group_id) VALUES(?,?)",
         "INSERT OR IGNORE INTO tasks(task_id,session_id,group_id,updated_at) VALUES(?,?,?,0)",
@@ -3445,19 +2856,19 @@ bool edc_state_ensure_turn(int64_t session_id, int64_t group_id, int64_t task_id
             return false;
         switch (i)
         {
-        case 0: /* sessions(session_id) */
+        case 0:
             sqlite3_bind_int64(st, 1, (sqlite3_int64)session_id);
             break;
-        case 1: /* groups(session_id, group_id) */
+        case 1:
             sqlite3_bind_int64(st, 1, (sqlite3_int64)session_id);
             sqlite3_bind_int64(st, 2, (sqlite3_int64)group_id);
             break;
-        case 2: /* tasks(task_id, session_id, group_id) */
+        case 2:
             sqlite3_bind_int64(st, 1, (sqlite3_int64)task_id);
             sqlite3_bind_int64(st, 2, (sqlite3_int64)session_id);
             sqlite3_bind_int64(st, 3, (sqlite3_int64)group_id);
             break;
-        default: /* turns(task_id, turn_ord) */
+        default:
             sqlite3_bind_int64(st, 1, (sqlite3_int64)task_id);
             sqlite3_bind_int(st, 2, turn_ord);
             break;
@@ -3471,10 +2882,6 @@ bool edc_state_ensure_turn(int64_t session_id, int64_t group_id, int64_t task_id
     return true;
 }
 
-/* Recompute the aggregates the runtime reads instead of walking rows:
- * turns.msg_count / turns.token_count. Called after any message insert or delete, so the
- * two numbers can never drift from the rows they summarize. Indexed range scan, no table
- * walk. */
 static void turn_recount(int64_t task_id, int turn_ord)
 {
     if (!g_db || task_id <= 0)
@@ -3500,9 +2907,6 @@ bool edc_msg_append(int64_t task_id, int turn_ord, int msg_ord, const struct cJS
     if (!g_db || task_id <= 0 || !msg || msg_ord < 0)
         return false;
 
-    /* body = the message minus the metadata that lives in columns (see kStoreOnlyMsgKeys).
-     * Splitting here is what keeps the two representations from drifting: a read merges the
-     * columns back, so there is exactly one place a value is stored. */
     char *body = msg_body_text(msg);
     if (!body)
         return false;
@@ -3516,12 +2920,6 @@ bool edc_msg_append(int64_t task_id, int turn_ord, int msg_ord, const struct cJS
     const cJSON *midf = cJSON_GetObjectItem((cJSON *)msg, "mid");
 
     sqlite3_stmt *st = NULL;
-    /* OR REPLACE on the natural key: re-appending the same position (a replayed event, a
-     * retry) overwrites rather than duplicating. The row's `id` primary key is rewritten
-     * too, so a changed message cannot leave two identities for one position.
-     *
-     * session_id / group_id come from the task row (edc_state_ensure_turn made sure it is
-     * there), so this function needs only the task key. */
     const char *sql =
         "INSERT OR REPLACE INTO messages(id,session_id,group_id,task_id,turn_ord,msg_ord,"
         "role,mid,ts,render,synthetic,payload,tokens,body) "
@@ -3536,8 +2934,6 @@ bool edc_msg_append(int64_t task_id, int turn_ord, int msg_ord, const struct cJS
         sds fallback = NULL;
         if (!id || !*id)
         {
-            /* No identity on the message: a deterministic positional one, so a re-flush
-             * cannot insert a second copy of the same message. */
             fallback = sdscatprintf(sdsempty(), "%s#%d.%d", edc_id_str(task_id), turn_ord, msg_ord);
             id = fallback;
         }
@@ -3565,8 +2961,6 @@ bool edc_msg_append(int64_t task_id, int turn_ord, int msg_ord, const struct cJS
         turn_recount(task_id, turn_ord);
     return ok;
 }
-
-/* ── Message rows end ─────────────────────────────────────────────────────── */
 
 struct cJSON *edc_msg_get(int64_t task_id, int turn_ord, int msg_ord)
 {
@@ -3619,13 +3013,11 @@ bool edc_msg_turn_move(int64_t old_task, int old_ord, int64_t new_session,
     if (!g_db || old_task <= 0 || new_task <= 0)
         return false;
     if (old_task == new_task && old_ord == new_ord)
-        return true; /* already where it belongs: nothing to move */
+        return true;
 
-    /* The destination's ancestor chain (and its turn row) must exist first. */
     if (!edc_state_ensure_turn(new_session, new_group, new_task, new_ord))
         return false;
 
-    /* Carry the watermarks across before the old row goes. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -3644,13 +3036,6 @@ bool edc_msg_turn_move(int64_t old_task, int old_ord, int64_t new_session,
         sqlite3_finalize(st);
     }
 
-    /* Messages FIRST: while they still point at the old turn row, changing the turns key
-     * would violate messages' foreign key.
-     *
-     * session_id / group_id are re-derived from the DESTINATION task in the same statement.
-     * They are denormalized copies of that task's owner, so leaving them alone would make
-     * the row claim the old group while sitting under the new one -- silently, and only
-     * for the reads that filter on those columns. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db,
@@ -3670,7 +3055,6 @@ bool edc_msg_turn_move(int64_t old_task, int old_ord, int64_t new_session,
             return false;
     }
 
-    /* Now nothing references the old turn row: drop it and recount the new one. */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(g_db, "DELETE FROM turns WHERE task_id=? AND turn_ord=?", -1, &st,
@@ -3719,8 +3103,6 @@ bool edc_msg_span_load(int64_t task_id, int turn_ord, int from, int to, struct e
     while (sqlite3_step(st) == SQLITE_ROW)
     {
         const int ord = sqlite3_column_int(st, 0);
-        /* Keep indices aligned with msg_ord: fill any hole with NULL. A gap only appears
-         * if a message was deleted out of the middle, which truncate does not do. */
         const int want = (ord - from) + 1;
         if (want > cap)
         {
@@ -3752,9 +3134,6 @@ char *edc_msg_user_payload_in_span(int64_t task_id, int turn_ord, int from, int 
     if (from < 0)
         from = 0;
 
-    /* Read ONLY the payload column; role/synthetic are column filters. body is never
-     * selected nor parsed -- a folded-paste lookup has no reason to decode the message
-     * text (perf showed parse_string dominating the sidebar after the token fix). */
     char sql[256];
     snprintf(sql, sizeof(sql),
              (to < 0) ? "SELECT payload FROM messages WHERE task_id=? AND turn_ord=? AND msg_ord>=? "
@@ -3777,7 +3156,7 @@ char *edc_msg_user_payload_in_span(int64_t task_id, int turn_ord, int from, int 
     if (sqlite3_step(st) == SQLITE_ROW)
     {
         if (found)
-            *found = true; /* a matching user message exists, even if payload is empty */
+            *found = true;
         const char *p = col_str(st, 0);
         if (p && *p)
             out = strdup(p);
@@ -3785,8 +3164,6 @@ char *edc_msg_user_payload_in_span(int64_t task_id, int turn_ord, int from, int 
     sqlite3_finalize(st);
     return out;
 }
-
-/* ── Addressing messages by id ─────────────────────────────────────────────── */
 
 bool edc_msg_ids_for_turn(int64_t task_id, int turn_ord, int from, int to,
                           struct edc_msg_ids *out)
@@ -3831,7 +3208,7 @@ bool edc_msg_ids_for_turn(int64_t task_id, int turn_ord, int from, int to,
             out->ids = grown_ids;
             int64_t *grown_tokens = realloc(out->tokens, (size_t)ncap * sizeof(*grown_tokens));
             if (!grown_tokens)
-                break; /* out->ids grew but n is unchanged -- free() still owns the old slots */
+                break;
             out->tokens = grown_tokens;
             cap = ncap;
         }
@@ -3879,8 +3256,6 @@ struct cJSON *edc_msg_get_by_id(const char *id)
     return out;
 }
 
-/* Stage the ids in a temp table so SQLite can do the ordering. Caller holds no lock: this
- * runs on the scheduler thread like every other store call. */
 static bool msg_ids_stage(const char *const *ids, int n)
 {
     if (!exec_sql(g_db,
@@ -3966,13 +3341,6 @@ int64_t edc_msg_tokens_by_ids(const char *const *ids, int n)
     if (!ids || n <= 0)
         return 0;
 
-    /* Pure read. This used to stage ids in the want_msg TEMP table before the SUM --
-     * CREATE/DELETE/INSERT per call -> a WAL commit just to compute a number (measured in
-     * the perf trace as vdbeCommit/PagerCommit). A SUM has no ordering requirement, so a
-     * point query per id is equivalent and touches nothing. Missing ids contribute zero,
-     * matching the old JOIN's behaviour. One prepared statement serves the whole batch.
-     * (The sidebar's hot path now caches tokens in the group history and no longer calls
-     * this at all; keeping it read-only still matters for any other caller.) */
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(g_db, "SELECT tokens FROM messages WHERE id=?", -1, &st, NULL) != SQLITE_OK)
         return -1;
@@ -4023,13 +3391,6 @@ char *edc_state_store_session_for_task(int64_t task_id)
     sqlite3_finalize(st);
     return out;
 }
-
-/* ── chat_bubbles: the TUI's durable view state (v9) ──────────────────────────
- * INVARIANT: only the scheduler actor thread calls these. The UI thread requests
- * a page through the channel actor and gets rows back as a channel message.
- * `line` is an encoded transcript line stored verbatim; decoding/encoding stays
- * in edc_chat_transcript.cpp so no escape rule is duplicated here.
- */
 
 bool edc_chat_bubble_append(const char *session_id, const struct edc_chat_bubble_fields *f,
                             int64_t *out_seq)
@@ -4127,8 +3488,6 @@ bool edc_chat_bubble_page(const char *session_id, int64_t before_seq, int limit,
         memset(r, 0, sizeof(*r));
         r->seq = sqlite3_column_int64(st, 0);
         r->render_pref = sqlite3_column_int(st, 2);
-        /* SELECT columns: 0=seq, 1=kind, 2=render_pref(int), 3=task_id,
-         * 4=header, 5=content, 6=highlight_lang. Skip column 2 here. */
         const int text_cols[5] = {1, 3, 4, 5, 6};
         char **dst[5] = {&r->kind, &r->task_id, &r->header, &r->content, &r->highlight_lang};
         for (int ci = 0; ci < 5; ci++) {
@@ -4140,14 +3499,13 @@ bool edc_chat_bubble_page(const char *session_id, int64_t before_seq, int limit,
         loaded++;
     }
     if (ok && step_rc != SQLITE_DONE)
-        ok = false; /* real DB error (OOM / locked) mid-scan */
+        ok = false;
     sqlite3_finalize(st);
     if (!ok) {
         edc_chat_bubble_rows_free(*out, loaded);
         *out = NULL; *n = 0;
         return false;
     }
-    /* An empty page (*out == NULL, loaded == 0) is a valid result, not an error. */
     *n = loaded;
     for (int i = 0, j = *n - 1; i < j; i++, j--) {
         struct edc_chat_bubble_row tmp = (*out)[i];
@@ -4186,11 +3544,6 @@ int64_t edc_chat_bubble_count(const char *session_id)
     sqlite3_finalize(st);
     return out;
 }
-
-
-/* ── jobs: scheduled jobs (v15) ────────────────────────────────────────────────
- * Only the scheduler runner thread calls these. Plain SQL against the `jobs`
- * table; no in-memory mirror, because schedule scans are rare and cheap. */
 
 bool edc_state_store_job_add(const struct edc_job_row *job)
 {
@@ -4281,7 +3634,7 @@ bool edc_state_store_job_list(struct edc_job_row **out, int *n)
     }
     sqlite3_finalize(st);
     if (!rows && count == 0)
-        return true; /* empty table */
+        return true;
     *out = rows;
     *n = count;
     return true;

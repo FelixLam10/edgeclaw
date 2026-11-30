@@ -312,16 +312,20 @@ static void test_unicode(void)
 
 static void test_binary_and_size_guards(void)
 {
-    TEST("grep: binary files and files past the size guard are skipped");
+    TEST("grep: binary files are skipped; a file past the old 8 MiB guard is searched");
 
     sds bin = edc_search_run_blocking(g_root, true, "TODO", "bin.dat", false, false, 10);
     CHECK(strstr(bin, "no matches") != NULL, "a NUL in the probe window makes the file binary: %s", bin);
     CHECK(strstr(bin, "1 files read") != NULL, "the binary was read, so it counts as read");
     sdsfree(bin);
 
+    /* No size ceiling any more: the file is streamed line by line, so its size is not a limit and
+     * there is nothing to skip. The match is on line 2 -- the first 8 MiB are one unterminated line
+     * of 'z' -- so a search that reads only a prefix cannot find it. This used to assert "no
+     * matches" plus "0 files read", which was the false negative: a file nobody looked at,
+     * reported as not containing the pattern. */
     sds big = edc_search_run_blocking(g_root, true, "TODO", "big.txt", false, false, 10);
-    CHECK(strstr(big, "no matches") != NULL, "a file over 8 MiB is skipped: %s", big);
-    CHECK(strstr(big, "0 files read") != NULL, "and it is skipped before being read, so it is not counted");
+    CHECK(strstr(big, "bigdir/big.txt:2:TODO big") != NULL, "a file over 8 MiB is searched: %s", big);
     sdsfree(big);
 
     sds hidden = edc_search_run_blocking(g_root, true, "TODO", ".hidden.txt", false, false, 10);

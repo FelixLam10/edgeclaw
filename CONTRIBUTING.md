@@ -51,9 +51,11 @@ Read these before a patch; they are the difference between a review and a rewrit
   in the interpreter.
 * **Tests are per-behaviour, not per-file** (`test_mention_pass`, `test_shell_job_control`,
   `test_llm_request`, …), and they drive the public entry points rather than internals.
-* **Comments explain why**, especially where the code looks odd. A comment that restates
-  the code is noise; a comment recording the measurement or the bug that forced the shape
-  is what makes the next change safe.
+* **Comments state contracts, not history.** One line, and only when it says something the
+  code cannot: a precondition, an ownership or lifetime rule, a thread requirement, a
+  non-obvious unit. How a shape came to be, what it used to look like, and which bug forced
+  it belong in the commit message or the test that now pins it. If a rule needs a paragraph
+  to justify itself, it belongs in an assertion instead.
 
 ## Changing the grammar
 

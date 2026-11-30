@@ -1537,6 +1537,11 @@ cc_test(
     # openpty() drives the passphrase prompt through a real terminal.
     linkopts = PTY_LINK_OPTS,
     target_compatible_with = POSIX_ONLY,
+    # Every case derives its own key, and one derivation is 600k PBKDF2 rounds by design.
+    # ~25 derivations land at 175s under ASan, i.e. inside medium's 300s only on an idle
+    # runner -- it has timed out twice on loaded ones. The cost is the security property,
+    # not a leak, so the budget is what has to move.
+    size = "large",
 )
 
 cc_test(
