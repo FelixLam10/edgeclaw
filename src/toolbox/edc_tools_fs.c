@@ -520,7 +520,14 @@ static void edc_tool_create_write_file(struct edc_toolbox *tb)
     EDC_LL_APPEND(struct edc_tool_param, params, edc_tool_param_new("content", edc_param_str_type("The content to write", NULL), true));
 
     struct edc_tool *tool = edc_tool_new(name, desc, params, edc_tool_exec_write_file_async);
-    edc_tool_set_snippet(tool, "Write a file (missing parent directories are created)");
+    edc_tool_set_snippet(tool, "Write a file; preferred over a shell heredoc (nothing to escape)");
+    /* The shell's equivalent is a heredoc or a redirect, and the honest reason to prefer this one
+     * is not size or speed: it is that the content is a JSON string, so there is no quoting layer to
+     * get wrong. A heredoc with a backslash, a `$`, or a line that happens to equal the delimiter
+     * mangles the file silently -- and on Windows it does not work at all, since `sh` may not exist.
+     * Deliberately NOT claiming the write is atomic: it still truncates in place (edc_file_write). */
+    edc_tool_set_guidelines(tool, "The content is written as given, with no shell quoting or heredoc delimiter to "
+                                  "escape, and missing parent directories are created.");
     edc_toolbox_register(tb, tool);
 }
 
@@ -539,8 +546,14 @@ static void edc_tool_create_list_dir(struct edc_toolbox *tb)
     struct edc_tool_param *params = NULL;
     EDC_LL_APPEND(struct edc_tool_param, params, edc_tool_param_new("path", edc_param_str_type("The directory path to list", NULL), true));
     struct edc_tool *tool = edc_tool_new(name, desc, params, edc_tool_exec_list_dir_async);
-    edc_tool_set_snippet(tool, "List one directory level");
-    edc_tool_set_guidelines(tool, "One level only -- it does not recurse.");
+    edc_tool_set_snippet(tool, "List one directory level; preferred over ls");
+    /* `ls` earns its keep at a terminal because a human reads the columns. The model does not: it
+     * reads `[DIR]  name` / `[FILE] name` one per line, without permissions, sizes or colours to
+     * skip. Naming the habit is what makes the preference land -- a snippet that only says "list"
+     * competes badly with a command the model has seen a million times. */
+    edc_tool_set_guidelines(tool, "One level only -- it does not recurse; use find to match names across a tree. "
+                                  "Entries come out one per line, tagged [DIR]/[FILE], with no ls styling to read "
+                                  "around.");
     edc_toolbox_register(tb, tool);
 }
 

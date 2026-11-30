@@ -684,15 +684,19 @@ static void test_file_tools_preference_rule(void)
 {
     TEST("render_prompt: file tools are preferred over the shell, and only when both are declared");
 
-    /* Shell + both file tools: one rule each, naming the tool to use instead. */
+    /* Shell + every file tool: one rule each, naming the tool to use instead. */
     struct edc_toolbox *full = bare_toolbox();
     add_tool(full, "exec_shell", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
     add_tool(full, "read_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
     add_tool(full, "edit_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
+    add_tool(full, "write_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
     sds prose = edc_toolset_render_prompt(full, EDC_TOOL_SCOPE_NORMAL, NULL);
     CHECK(strstr(prose, "Read files with read_file") != NULL, "reading names read_file: %.200s", prose);
     CHECK(strstr(prose, "Change a file with edit_file") != NULL, "editing names edit_file");
     CHECK(strstr(prose, "sed -i") != NULL, "and names the shell habit it replaces");
+    CHECK(strstr(prose, "replace a whole file with write_file") != NULL,
+          "writing gets its own rule, not a parenthetical in the edit one");
+    CHECK(strstr(prose, "heredoc") != NULL, "and names the shell habit it replaces");
     sdsfree(prose);
     edc_toolbox_free(full);
 
@@ -700,11 +704,55 @@ static void test_file_tools_preference_rule(void)
     struct edc_toolbox *noshell = bare_toolbox();
     add_tool(noshell, "read_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
     add_tool(noshell, "edit_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
+    add_tool(noshell, "write_file", EDC_TOOL_SCOPE_NORMAL, EDC_TOOL_EXPOSURE_DIRECT);
     sds quiet = edc_toolset_render_prompt(noshell, EDC_TOOL_SCOPE_NORMAL, NULL);
     CHECK(strstr(quiet, "Read files with read_file") == NULL, "without exec_shell the rule is absent");
+    CHECK(strstr(quiet, "replace a whole file with write_file") == NULL,
+          "and so is the write rule: with no shell there is no heredoc to warn about");
     CHECK(strstr(quiet, "Read a file before editing it") != NULL, "but the read-before-edit rule stays");
     sdsfree(quiet);
     edc_toolbox_free(noshell);
+}
+
+/* The two tools that had no pull of their own against their shell equivalents.
+ *
+ * read_file/edit_file/grep/find each got a preference rule; write_file and list_dir did not, and
+ * their snippets were neutral ("Write a file", "List one directory level") against habits the model
+ * has seen a million times -- a heredoc and `ls`. The snippet is what edc_toolset_render_prompt()
+ * shows on every request, so it is the cheapest place to put the pull. */
+static void test_remaining_file_tools_name_their_alternative(void)
+{
+    TEST("schema: write_file and list_dir prefer themselves over the shell habit they replace");
+
+    struct edc_toolbox *tb = bare_toolbox();
+    edc_tools_fs_register(tb);
+
+    struct edc_tool *write_tool = NULL;
+    struct edc_tool *list_tool = NULL;
+    HASH_FIND_STR(tb->tools, "write_file", write_tool);
+    HASH_FIND_STR(tb->tools, "list_dir", list_tool);
+    CHECK(write_tool && list_tool, "both real tools are registered");
+
+    if (write_tool)
+    {
+        CHECK(write_tool->snippet && strstr(write_tool->snippet, "heredoc") != NULL,
+              "write_file's snippet names the habit: %s", write_tool->snippet ? write_tool->snippet : "(null)");
+        CHECK(write_tool->guidelines && strstr(write_tool->guidelines, "quoting") != NULL,
+              "and its guidelines say what the shell gets wrong");
+        /* The reason to prefer it is escaping, NOT atomicity -- the write still truncates in place.
+         * A guideline promising otherwise would be a lie the model could repeat to the user. */
+        CHECK(write_tool->guidelines && strstr(write_tool->guidelines, "atomic") == NULL,
+              "and it does not claim a property write_file does not have");
+    }
+    if (list_tool)
+    {
+        CHECK(list_tool->snippet && strstr(list_tool->snippet, "ls") != NULL,
+              "list_dir's snippet names the habit: %s", list_tool->snippet ? list_tool->snippet : "(null)");
+        CHECK(list_tool->guidelines && strstr(list_tool->guidelines, "find") != NULL,
+              "and points at find for the recursive case");
+    }
+
+    edc_toolbox_free(tb);
 }
 
 /* The schema `description` is what the model reads when choosing a function. Guidelines live
@@ -754,10 +802,19 @@ static void test_search_preference_is_in_the_schema_description(void)
                   strstr(find_desc->valuestring, "Prefer") != NULL,
                   "find's schema description tells the model to prefer it over exec_shell");
         if (shell_desc && cJSON_IsString(shell_desc))
+        {
             CHECK(strstr(shell_desc->valuestring, "grep") != NULL &&
                   (strstr(shell_desc->valuestring, "use the") != NULL ||
                    strstr(shell_desc->valuestring, "Use the") != NULL),
                   "exec_shell's schema description defers searching to grep/find");
+            /* Reading and writing too: the description named searching and listing but stayed
+             * silent about those, which read as permission, and that gap is what the 917:1
+             * exec_shell-to-read_file ratio in docs/limitations.md came from. */
+            CHECK(strstr(shell_desc->valuestring, "read_file") != NULL &&
+                  strstr(shell_desc->valuestring, "write_file") != NULL &&
+                  strstr(shell_desc->valuestring, "edit_file") != NULL,
+                  "and defers reading and writing as well: %.240s", shell_desc->valuestring);
+        }
 
         cJSON_Delete(grep_schema);
         cJSON_Delete(find_schema);
@@ -1103,6 +1160,7 @@ int main(void)
     test_render_prompt_is_terse_and_ruleful();
     test_search_tools_flip_the_search_rule();
     test_file_tools_preference_rule();
+    test_remaining_file_tools_name_their_alternative();
     test_search_preference_is_in_the_schema_description();
     test_read_file_window();
     test_read_capped();

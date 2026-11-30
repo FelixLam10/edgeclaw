@@ -367,8 +367,15 @@ static void append_rules(sds *out, struct edc_toolbox *tb, cJSON *decl)
         rules = sdscat(rules, "- Read files with read_file, not `cat`/`head`/`tail`/`sed` in exec_shell: it is "
                               "bounded, pages with offset, and a read stays visible in the transcript.\n");
     if (exec && decl_has(decl, "edit_file"))
-        rules = sdscat(rules, "- Change a file with edit_file (or write_file), not `sed -i` or a shell redirect: "
-                              "exact, shown as a diff, and refused rather than guessed when old_text is ambiguous.\n");
+        rules = sdscat(rules, "- Change a file with edit_file, not `sed -i`: exact, shown as a diff, and refused "
+                              "rather than guessed when old_text is ambiguous.\n");
+    /* write_file gets its own line rather than a parenthetical in the one above: a whole file being
+     * replaced is a different decision from a narrow edit, and the shell idiom it competes with (a
+     * heredoc) has a failure mode the model has no reason to suspect -- a `$` or a backslash in the
+     * body, or a line equal to the delimiter, silently changes the content. */
+    if (exec && decl_has(decl, "write_file"))
+        rules = sdscat(rules, "- Create or replace a whole file with write_file, not a heredoc or a shell "
+                              "redirect: there is no quoting or delimiter to get wrong.\n");
     if (decl_has(decl, "read_file") && decl_has(decl, "edit_file"))
         rules = sdscat(rules,
                        "- Read a file before editing it: edit_file's old_text must match the file byte for byte.\n");
