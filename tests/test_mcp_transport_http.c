@@ -66,25 +66,41 @@ static void *handle_conn(void *arg)
     }
     char *cl = strcasestr(req, "Content-Length:");
     int bodylen = cl ? atoi(cl + 15) : 0;
-    while (bodylen > 0)
+    char body_buf[2048];
+    size_t body_got = 0;
+    while (bodylen > 0 && body_got < sizeof(body_buf) - 1)
     {
-        char tmp[512];
-        ssize_t n = recv(fd, tmp, (size_t)(bodylen > 512 ? 512 : bodylen), 0);
+        ssize_t n = recv(fd, body_buf + body_got, (size_t)(bodylen > 512 ? 512 : bodylen), 0);
         if (n <= 0) break;
+        body_got += (size_t)n;
         bodylen -= (int)n;
     }
+    body_buf[body_got] = '\0';
     s->requests++;
     if (strcasestr(req, "Mcp-Session-Id:"))
         s->saw_session_header = 1;
-    static const char body[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}";
-    char resp[512];
+    const char *payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}";
+    const char *ctype = "application/json";
+    char alt[512];
+    if (strstr(body_buf, "rpcerror"))
+    {
+        snprintf(alt, sizeof(alt), "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"nope\"}}");
+        payload = alt;
+    }
+    else if (strstr(body_buf, "sseresp"))
+    {
+        snprintf(alt, sizeof(alt), "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n");
+        payload = alt;
+        ctype = "text/event-stream";
+    }
+    char resp[700];
     snprintf(resp, sizeof(resp),
              "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/json\r\n"
+             "Content-Type: %s\r\n"
              "Mcp-Session-Id: sess-42\r\n"
              "Content-Length: %zu\r\n"
              "Connection: close\r\n\r\n%s",
-             sizeof(body) - 1, body);
+             ctype, strlen(payload), payload);
     send(fd, resp, strlen(resp), 0);
     close(fd);
     return NULL;
@@ -132,6 +148,7 @@ struct ctx
     int reply_on_runner;
     int result_ok;
     int notifies;
+    int got_error;
     char last_method[128];
     uv_loop_t *loop;
     volatile int runner_stop; /* set by main, polled by runner thread */
@@ -144,6 +161,7 @@ static void on_reply(void *p, struct edc_mcp_reply *reply)
     c->reply_tid = uv_thread_self();
     c->reply_on_runner = uv_thread_equal(&c->reply_tid, &c->runner_tid);
     c->result_ok = reply->result && cJSON_IsTrue(cJSON_GetObjectItem(reply->result, "ok"));
+    if (reply->error) c->got_error++;
 }
 
 static void on_notify(void *p, const char *method, cJSON *params)
@@ -207,6 +225,27 @@ int main(void)
         CHECK(c.notifies >= 1, "SSE notification delivered (got %d)", c.notifies);
         CHECK(strcmp(c.last_method, "notifications/tools/list_changed") == 0,
               "notification method correct: '%s'", c.last_method);
+
+        /* JSON-RPC error response (server decides by method name in the POST body). */
+        c.replies = 0; c.got_error = 0;
+        sds ef = edc_mcp_jsonrpc_request(2, "rpcerror", NULL);
+        edc_mcp_transport_send(t, ef); sdsfree(ef);
+        for (int i = 0; i < 100 && c.replies == 0; i++) uv_sleep(20);
+        CHECK(c.replies == 1 && c.got_error == 1, "JSON-RPC error surfaced as error reply");
+
+        /* SSE-formatted POST response: parse_and_deliver's is_sse branch. */
+        c.replies = 0; c.result_ok = 0; c.got_error = 0;
+        sds sf = edc_mcp_jsonrpc_request(3, "sseresp", NULL);
+        edc_mcp_transport_send(t, sf); sdsfree(sf);
+        for (int i = 0; i < 100 && c.replies == 0; i++) uv_sleep(20);
+        CHECK(c.replies == 1 && c.result_ok && !c.got_error, "SSE-formatted POST response parsed");
+
+        /* cancel(id) emits a notifications/cancelled frame (best effort, no reply expected). */
+        int before = srv.requests;
+        edc_mcp_transport_cancel(t, 99);
+        uv_sleep(100);
+        CHECK(srv.requests > before, "cancel issued a request (notifications/cancelled)");
+
         edc_mcp_transport_free(t);
     }
 

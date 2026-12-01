@@ -75,5 +75,7 @@ extern struct uv_loop_s *edc_mcp_transport_loop(struct edc_mcp_transport *t);
  * onto a transport and assert it reaches reply_fn on the runner thread. Production never uses
  * this. Returns false if the transport is closing. */
 extern bool edc_mcp_transport_inject_reply_for_test(struct edc_mcp_transport *t, struct edc_mcp_reply *reply);
+extern bool edc_mcp_transport_inject_notify_for_test(struct edc_mcp_transport *t, const char *method, cJSON *params);
+extern bool edc_mcp_transport_inject_disconnect_for_test(struct edc_mcp_transport *t, const char *reason);
 
 #endif /* __EDC_MCP_TRANSPORT_H__ */

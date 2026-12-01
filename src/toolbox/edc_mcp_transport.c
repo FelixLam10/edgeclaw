@@ -317,3 +317,13 @@ bool edc_mcp_transport_inject_reply_for_test(struct edc_mcp_transport *t, struct
 {
     return edc_mcp_transport_enqueue_reply(t, reply);
 }
+
+bool edc_mcp_transport_inject_notify_for_test(struct edc_mcp_transport *t, const char *method, cJSON *params)
+{
+    return edc_mcp_transport_enqueue_notify(t, method, params);
+}
+
+bool edc_mcp_transport_inject_disconnect_for_test(struct edc_mcp_transport *t, const char *reason)
+{
+    return edc_mcp_transport_enqueue_disconnect(t, reason);
+}

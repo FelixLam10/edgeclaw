@@ -52,6 +52,8 @@ struct observed
     char first_desc[256]; /* description of the first tool in the latest list */
     int result_calls;
     int result_ok;
+    int disconnects;
+    char last_reason[128];
 };
 static void on_tools(void *ctx, struct edc_mcp_client *client, struct edc_mcp_tool_list *list)
 {
@@ -70,6 +72,13 @@ static void on_call(void *ctx, int64_t id, cJSON *result, const char *error)
     o->result_calls++;
     if (result && cJSON_IsTrue(cJSON_GetObjectItem(result, "ok")))
         o->result_ok++;
+}
+
+static void on_disconnected(void *ctx, const char *reason)
+{
+    struct observed *o = (struct observed *)ctx;
+    o->disconnects++;
+    snprintf(o->last_reason, sizeof(o->last_reason), "%s", reason ? reason : "");
 }
 
 static struct edc_mcp_reply *reply_with_result(int64_t id, const char *result_json)
@@ -93,6 +102,7 @@ int main(void)
     struct edc_mcp_transport *t = edc_mcp_transport_base_new(&loop, NULL, NULL, NULL);
     edc_mcp_transport_set_impl(t, f, fake_send, fake_cancel, fake_close);
     struct edc_mcp_client *c = edc_mcp_client_new(t, "2025-06-18", on_tools, on_call, &o);
+    edc_mcp_client_set_disconnect_cb(c, on_disconnected, &o);
 
     printf("-- handshake sequence\n");
     edc_mcp_client_start(c);
@@ -152,6 +162,28 @@ int main(void)
     for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
     CHECK(o.result_calls == 1, "late reply after cancel ignored (calls=%d)", o.result_calls);
 
+    printf("-- server notification triggers refresh\n");
+    {
+        int before = f->nframes;
+        int tools_before = o.tools_calls;
+        edc_mcp_transport_inject_notify_for_test(t, "notifications/tools/list_changed", NULL);
+        for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
+        CHECK(f->nframes == before + 1 && strstr(f->frames[before], "tools/list") != NULL,
+              "list_changed notification sent tools/list immediately");
+        cJSON *sent = cJSON_Parse(f->frames[before]);
+        cJSON *idn = sent ? cJSON_GetObjectItem(sent, "id") : NULL;
+        int64_t list_id = cJSON_IsNumber(idn) ? (int64_t)idn->valuedouble : -1;
+        if (sent) cJSON_Delete(sent);
+        edc_mcp_transport_inject_reply_for_test(t, reply_with_result(list_id, "{\"tools\":[{\"name\":\"n\"}]}"));
+        for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
+        CHECK(o.tools_calls == tools_before + 1, "notification-triggered refresh led to tools_fn");
+        /* An unrelated notification must not trigger a refresh. */
+        before = f->nframes;
+        edc_mcp_transport_inject_notify_for_test(t, "notifications/message", NULL);
+        for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
+        CHECK(f->nframes == before, "unrelated notification ignored");
+    }
+
     printf("-- periodic refresh fallback\n");
     {
         int before = f->nframes;
@@ -168,6 +200,19 @@ int main(void)
         for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
         CHECK(o.tools_calls == tools_before + 1, "refresh tick led to tools_fn (got %d->%d)",
               tools_before, o.tools_calls);
+    }
+
+    printf("-- transport disconnect\n");
+    {
+        /* Leave one call in flight so on_disconnect exercises its pending-fail loop. */
+        int before = o.result_calls;
+        edc_mcp_client_call(c, 300, "search", NULL);
+        edc_mcp_transport_inject_disconnect_for_test(t, "server gone");
+        for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
+        CHECK(o.disconnects == 1 && strcmp(o.last_reason, "server gone") == 0,
+              "disconnect callback fired with reason: '%s'", o.last_reason);
+        CHECK(edc_mcp_client_state(c) == EDC_MCP_CLIENT_FAILED, "state FAILED after disconnect");
+        CHECK(o.result_calls > before, "in-flight calls were failed on disconnect");
     }
 
     edc_mcp_client_free(c);
