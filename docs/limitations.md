@@ -97,6 +97,20 @@ and — even though `/etc` stays readable so tools keep working — the system f
 permission bits already implied they were off limits (`/etc/shadow`, `/etc/sudoers`,
 `/etc/ssl/private`, the ssh host keys).
 
+#### Spawned processes (MCP stdio servers) need their executable on an allowed path
+
+Landlock grants `EXECUTE` only to paths in the read-only whitelist, and that whitelist is the
+system directories plus **the current HOME, resolved at config load**. An MCP stdio server is
+spawned through the sandbox helper, so its executable and interpreter must sit under one of
+those paths. A `node`/`npx`/`python` installed under the normal HOME works out of the box;
+one installed **outside** the current HOME and the system directories (a custom prefix under
+`/opt`, `/srv`, or a real HOME that was swapped out for an isolated test HOME) fails to start
+with `sh: 1: node: Permission denied` in the log. The fix is to add the executable's directory
+(and any library directories it needs) to `sandbox.ro_paths`, and the server script's directory
+to `sandbox.rw_paths`, via `/sandbox add-ro` / `add-rw` or config.json. This is the whitelist
+doing its job, not a bug: a process must not execute arbitrary paths by default. `/mcp` reports
+a server as failed when it cannot start; the reason is in the log.
+
 ### Folding (long conversations)
 
 Compaction produces a summary plus a `<read-files>` / `<modified-files>` list. That list is
