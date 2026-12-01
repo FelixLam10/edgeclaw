@@ -27,6 +27,7 @@
 #include "tls_stub.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -60,6 +61,7 @@ struct seen
     char error[512];
     bool closed;
     bool timed_out;
+    int idle_ms; /* >0: install an idle deadline from the HS callback (0 = default total) */
 };
 
 static void on_event(struct edc_https_request *req, int ev, void *data)
@@ -73,6 +75,9 @@ static void on_event(struct edc_https_request *req, int ev, void *data)
     switch (ev)
     {
     case EDC_HTTPS_EVENT_HS: {
+        /* Idle-deadline cases opt in from the HS callback, the documented call site. */
+        if (s->idle_ms > 0)
+            edc_https_request_set_timeout(req, s->idle_ms, true);
         /* The client only establishes TLS; the CALLER writes the request. This is the shape
          * edc_llm_actor.c uses, and forgetting it is why the first version of this test saw
          * a handshake and then nothing: the stub was waiting for a request that never came. */
@@ -129,6 +134,69 @@ static void watchdog(void *arg)
     }
     s->timed_out = true;
     uv_sem_post(&s->done);
+}
+
+/* A plaintext loopback server that READS the request before answering, so the client's request
+ * write does not hit a closed peer (which would surface as ECONNRESET). Unlike the one-shot
+ * plain_server above, this one stays until it has consumed the request headers. */
+struct mcp_plain_server
+{
+    int listen_fd;
+    int port;
+    uv_thread_t thread;
+    const char *response;
+};
+static void mcp_plain_server_thread(void *arg)
+{
+    struct mcp_plain_server *s = arg;
+    char req[2048];
+    int fd = accept(s->listen_fd, NULL, NULL);
+    if (fd >= 0)
+    {
+        size_t got = 0;
+        while (got < sizeof(req) - 1)
+        {
+            ssize_t n = recv(fd, req + got, 1, 0);
+            if (n <= 0)
+                break;
+            got += (size_t)n;
+            req[got] = '\0';
+            if (got >= 4 && strcmp(req + got - 4, "\r\n\r\n") == 0)
+                break;
+        }
+        const char *body = s->response;
+        size_t len = strlen(body), sent = 0;
+        while (sent < len)
+        {
+            ssize_t n = send(fd, body + sent, len - sent, 0);
+            if (n <= 0)
+                break;
+            sent += (size_t)n;
+        }
+        close(fd);
+    }
+}
+static int mcp_plain_server_start(struct mcp_plain_server *s, const char *response)
+{
+    memset(s, 0, sizeof(*s));
+    s->response = response;
+    s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (s->listen_fd < 0)
+        return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    socklen_t alen = sizeof(addr);
+    if (bind(s->listen_fd, (struct sockaddr *)&addr, alen) != 0 || listen(s->listen_fd, 4) != 0 ||
+        getsockname(s->listen_fd, (struct sockaddr *)&addr, &alen) != 0)
+    {
+        close(s->listen_fd);
+        return -1;
+    }
+    s->port = ntohs(addr.sin_port);
+    return uv_thread_create(&s->thread, mcp_plain_server_thread, s) == 0;
 }
 
 static char g_dir[512];
@@ -496,6 +564,136 @@ static void test_timeout()
 
     tls_stub_stop(&stub);
     unsetenv("EDGECLAW_HTTPS_TIMEOUT_MS");
+}
+
+/* A response whose body arrives in two chunks with a pause in between. With the default
+ * total deadline, the pause exceeds the budget and the request times out; with an idle
+ * deadline installed from the HS callback, the first chunk resets the timer and the request
+ * survives to read the second chunk. This is exactly what a long-lived SSE stream needs. */
+static void test_idle_deadline_resets_on_body()
+{
+    TEST("an idle deadline is reset by body bytes; a total deadline is not");
+
+    /* A body long enough to be sent in many small chunks with a gap between each. Total
+     * transfer time clearly exceeds a total deadline; no single gap exceeds an idle deadline.
+     * Only a client that resets its timer on EVERY chunk reaches the complete body. */
+    static const char body[] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static char response[256];
+    snprintf(response, sizeof(response),
+             "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             strlen(body), body);
+    const size_t chunk_cap = 20;
+    const int gap_ms = 150;
+    const int total_budget_ms = 400; /* < total transfer (~8 gaps * 150 = 1200 ms): MUST time out */
+    const int idle_budget_ms = 400;  /* > any single 150 ms gap: MUST survive every chunk */
+
+    /* Case 1: no setter -> global deadline -> the gap kills it. Drive the global deadline
+     * through the environment so the test does not wait 300 s. */
+    { char b[32]; snprintf(b, sizeof(b), "%d", total_budget_ms); setenv("EDGECLAW_HTTPS_TIMEOUT_MS", b, 1); }
+    struct tls_stub stub;
+    memset(&stub, 0, sizeof(stub));
+    if (tls_stub_start(&stub, g_cert, g_key, response) != 0)
+    {
+        CHECK(false, "could not start the split TLS stub");
+        unsetenv("EDGECLAW_HTTPS_TIMEOUT_MS");
+        return;
+    }
+    stub.idle_chunk_bytes = chunk_cap;
+    stub.idle_gap_ms = gap_ms;
+
+    char url[128];
+    snprintf(url, sizeof(url), "https://localhost:%d/idle", stub.port);
+
+    struct seen total;
+    const bool total_closed = run(url, &total);
+    CHECK(total_closed && strstr(total.error, "timed out") != NULL,
+          "default total deadline (%d ms) fires during the %d ms gap: %.80s",
+          total_budget_ms, gap_ms, total.error);
+    free_seen(&total);
+    tls_stub_stop(&stub);
+    unsetenv("EDGECLAW_HTTPS_TIMEOUT_MS");
+
+    /* Case 2: idle setter from HS -> first chunk resets the timer -> survives the gap. */
+    if (tls_stub_start(&stub, g_cert, g_key, response) != 0)
+    {
+        CHECK(false, "could not start the second split TLS stub");
+        return;
+    }
+    stub.idle_chunk_bytes = chunk_cap;
+    stub.idle_gap_ms = gap_ms;
+    /* tls_stub_start() rebinds to a fresh kernel-assigned port. */
+    snprintf(url, sizeof(url), "https://localhost:%d/idle", stub.port);
+
+    struct seen idle;
+    memset(&idle, 0, sizeof(idle));
+    uv_sem_init(&idle.done, 0);
+    idle.idle_ms = idle_budget_ms;
+    struct edc_https_client *client = edc_https_client_new(g_cert);
+    CHECK(client != NULL, "client created for the idle case");
+    if (client)
+    {
+        CHECK(edc_https_client_connect(client, url, on_event, &idle) == 0, "idle request queued");
+        uv_thread_t dog;
+        const bool dog_ok = uv_thread_create(&dog, watchdog, &idle) == 0;
+        uv_sem_wait(&idle.done);
+        if (dog_ok)
+            uv_thread_join(&dog);
+        edc_https_client_free(client);
+        uv_sem_destroy(&idle.done);
+    }
+    CHECK(idle.closed && !idle.timed_out, "idle request completed without timing out");
+    CHECK(idle.status == 200, "idle request got HTTP 200 (got %d)", idle.status);
+    CHECK(idle.body && strcmp(idle.body, body) == 0,
+          "idle request got the full body across all gaps (%zu bytes): '%s'",
+          idle.body ? sdslen(idle.body) : 0, idle.body ? idle.body : "(null)");
+    CHECK(idle.error[0] == '\0', "no error on the idle request: %.80s", idle.error);
+    free_seen(&idle);
+    tls_stub_stop(&stub);
+}
+
+static void test_plaintext_http_loopback()
+{
+    TEST("http:// on loopback skips TLS and delivers a plain HTTP response");
+
+    static const char *response =
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n" "pong";
+    struct mcp_plain_server srv;
+    if (!mcp_plain_server_start(&srv, response))
+    {
+        CHECK(false, "could not start the plaintext loopback server");
+        return;
+    }
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", srv.port);
+
+    struct seen s;
+    const bool closed = run(url, &s);
+    CHECK(closed && !s.timed_out, "the plaintext request completed (no TLS handshake needed)");
+    CHECK(s.status == 200, "got HTTP 200 over plaintext (got %d)", s.status);
+    CHECK(s.body && strcmp(s.body, "pong") == 0, "got the plain body: '%s'", s.body ? s.body : "(null)");
+    CHECK(s.error[0] == '\0', "no error: %.80s", s.error);
+    free_seen(&s);
+    uv_thread_join(&srv.thread);
+    close(srv.listen_fd);
+}
+
+static void test_plaintext_http_remote_refused()
+{
+    TEST("http:// to a non-loopback host is refused synchronously");
+
+    struct edc_https_client *client = edc_https_client_new(g_cert);
+    CHECK(client != NULL, "client created");
+    if (!client)
+        return;
+    struct seen s;
+    memset(&s, 0, sizeof(s));
+    /* priv ownership stays with the caller on a -1 return (documented contract). */
+    const int rc = edc_https_client_connect(client, "http://example.com/mcp", on_event, &s);
+    CHECK(rc == -1, "connect() refuses remote plaintext synchronously (got %d)", rc);
+    CHECK(s.n_events == 0, "and delivered no event");
+    edc_https_client_free(client);
 }
 
 static void test_success_event_sequence()
@@ -1093,6 +1291,9 @@ int main(void)
     test_handshake_failure_tries_the_next_address();
     test_handshake_failure_with_a_non_http_peer();
     test_timeout();
+    test_idle_deadline_resets_on_body();
+    test_plaintext_http_loopback();
+    test_plaintext_http_remote_refused();
     test_success_event_sequence();
     test_status_only_bodyless();
 
