@@ -25,7 +25,15 @@ static const char *kServerScript =
     "    if not line: continue\n"
     "    req=json.loads(line)\n"
     "    i=req.get('id',0)\n"
-    "    out=json.dumps({'jsonrpc':'2.0','id':i,'result':{'ok':True}})\n"
+    "    m=req.get('method','')\n"
+    "    if m=='malformed':\n"
+    "        sys.stdout.write('not json\\n'); sys.stdout.flush(); continue\n"
+    "    if m=='rpcmethod':\n"
+    "        out=json.dumps({'jsonrpc':'2.0','id':i,'error':{'code':-32601,'message':'nope'}})\n"
+    "    elif m=='srvnotify':\n"
+    "        out=json.dumps({'jsonrpc':'2.0','method':'notifications/tools/list_changed','params':{}})\n"
+    "    else:\n"
+    "        out=json.dumps({'jsonrpc':'2.0','id':i,'result':{'ok':True}})\n"
     "    half=len(out)//2\n"
     "    sys.stdout.write(out[:half]); sys.stdout.flush()\n"
     "    time.sleep(0.05)\n"
@@ -37,6 +45,9 @@ struct ctx
     uv_thread_t runner_tid;
     int reply_on_runner;
     int result_ok;
+    int got_error;
+    char last_method[128];
+    int notifies;
     int64_t got_ids[8];   /* ids of replies, to verify none were lost */
     uv_loop_t *loop;
     volatile int runner_stop;
@@ -51,11 +62,15 @@ static void on_reply(void *p, struct edc_mcp_reply *reply)
     uv_thread_t self = uv_thread_self();
     c->reply_on_runner = uv_thread_equal(&self, &c->runner_tid);
     c->result_ok = reply->result && cJSON_IsTrue(cJSON_GetObjectItem(reply->result, "ok"));
+    if (reply->error) c->got_error++;
 }
 
 static void on_notify(void *p, const char *method, cJSON *params)
 {
-    (void)p; (void)method; (void)params;
+    struct ctx *c = p;
+    (void)params;
+    c->notifies++;
+    snprintf(c->last_method, sizeof(c->last_method), "%s", method ? method : "");
 }
 
 static void runner_thread(void *arg)
@@ -137,6 +152,36 @@ int main(void)
                 if (c.got_ids[i] >= 11 && c.got_ids[i] <= 13) ids++;
             CHECK(ids == 3, "all three ids accounted for (got %d)", ids);
             edc_mcp_transport_free(t2);
+        }
+    }
+
+    /* Error reply, server notification, and malformed line: exercise handle_line branches. */
+    printf("\n-- error reply / notification / malformed\n");
+    {
+        c.replies = 0; c.got_error = 0; c.notifies = 0; c.result_ok = 1;
+        cJSON *args = cJSON_CreateArray();
+        cJSON_AddItemToArray(args, cJSON_CreateString(script));
+        struct edc_mcp_transport *t3 =
+            edc_mcp_transport_stdio_new(&loop, "python3", args, NULL, NULL, 5000, NULL, on_reply, on_notify, &c);
+        cJSON_Delete(args);
+        CHECK(t3 != NULL, "third transport created");
+        if (t3)
+        {
+            sds f = edc_mcp_jsonrpc_request(21, "rpcmethod", NULL);
+            edc_mcp_transport_send(t3, f); sdsfree(f);
+            for (int i = 0; i < 100 && c.replies == 0; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
+            CHECK(c.replies == 1 && c.got_error == 1, "JSON-RPC error surfaced as error reply");
+
+            f = edc_mcp_jsonrpc_request(22, "srvnotify", NULL);
+            edc_mcp_transport_send(t3, f); sdsfree(f);
+            for (int i = 0; i < 100 && c.notifies == 0; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
+            CHECK(c.notifies >= 1 && strcmp(c.last_method, "notifications/tools/list_changed") == 0,
+                  "server notification delivered: '%s'", c.last_method);
+
+            f = edc_mcp_jsonrpc_request(23, "malformed", NULL);
+            edc_mcp_transport_send(t3, f); sdsfree(f);
+            uv_sleep(100); /* malformed line is logged, no reply/notify */
+            edc_mcp_transport_free(t3);
         }
     }
 

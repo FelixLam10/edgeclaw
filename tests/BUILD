@@ -2287,6 +2287,19 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 cc_test(
+    name = "test_commands_mcp",
+    srcs = ["test_commands_mcp.c", "test_ws.h", "test_fs_util.h"],
+    deps = [
+        "//src/common:common",
+        "//src/kernel:kernel",
+        "//src/shell:shell",
+        "//src/toolbox:toolbox",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
+)
+
+cc_test(
     name = "test_commands_reload",
     srcs = ["test_commands_reload.c", "test_ws.h", "test_fs_util.h"],
     deps = [
