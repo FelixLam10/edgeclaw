@@ -29,6 +29,11 @@ typedef void (*edc_mcp_reply_fn)(void *ctx, struct edc_mcp_reply *reply);
  * |params| are borrowed for the duration of the call. */
 typedef void (*edc_mcp_notify_fn)(void *ctx, const char *method, cJSON *params);
 
+/* Called on the RUNNER thread when the transport loses its connection to the server (stdio
+ * process exited unexpectedly; HTTP session expired). The client/registry uses this to trigger
+ * a backoff reconnect. |reason| is a short human-readable cause. */
+typedef void (*edc_mcp_disconnect_fn)(void *ctx, const char *reason);
+
 /* Constructors. |loop| is the runner loop; |reply_fn| fires there. Both transports queue their
  * network work off-thread as needed and marshal replies back to |loop| via uv_async. */
 extern struct edc_mcp_transport *edc_mcp_transport_http_new(struct uv_loop_s *loop, const char *cacert_path,
@@ -55,7 +60,8 @@ extern void edc_mcp_transport_cancel(struct edc_mcp_transport *t, int64_t id);
 /* Replace the reply/notify callbacks and their ctx (used by edc_mcp_client to bind itself to a
  * transport that was constructed with placeholder callbacks). Called on the runner thread. */
 extern void edc_mcp_transport_set_callbacks(struct edc_mcp_transport *t, edc_mcp_reply_fn reply_fn,
-                                            edc_mcp_notify_fn notify_fn, void *ctx);
+                                            edc_mcp_notify_fn notify_fn, edc_mcp_disconnect_fn disconnect_fn,
+                                            void *ctx);
 
 /* Close the transport: stop accepting replies, cancel in-flight work, release resources. Called
  * on the runner thread; pending queued replies are dropped (their reply structs freed). */

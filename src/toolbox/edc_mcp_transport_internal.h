@@ -26,6 +26,7 @@ extern void edc_mcp_transport_set_impl(struct edc_mcp_transport *t, void *impl, 
  * ownership of |reply| on success. Called from the network thread (HTTP) or runner (stdio). */
 extern bool edc_mcp_transport_enqueue_reply(struct edc_mcp_transport *t, struct edc_mcp_reply *reply);
 extern bool edc_mcp_transport_enqueue_notify(struct edc_mcp_transport *t, const char *method, cJSON *params);
+extern bool edc_mcp_transport_enqueue_disconnect(struct edc_mcp_transport *t, const char *reason);
 
 /* Tear down the shared bridge (calls close_fn, drains queues, closes the async handle). The
  * transport memory is freed in the async close callback -- do not touch t after calling this. */

@@ -35,4 +35,7 @@ extern int edc_mcp_registry_server_count(struct edc_mcp_registry *r);
 extern void edc_mcp_registry_set_global(struct edc_mcp_registry *r);
 extern struct edc_mcp_registry *edc_mcp_registry_global(void);
 
+/* Number of automatic reconnect attempts so far (for tests and the /mcp panel). */
+extern int edc_mcp_registry_reconnect_count(struct edc_mcp_registry *r);
+
 #endif /* __EDC_MCP_REGISTRY_H__ */

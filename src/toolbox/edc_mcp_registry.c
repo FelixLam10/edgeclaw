@@ -56,8 +56,12 @@ struct mcp_server
     struct edc_mcp_registry *registry;
     sds *registered;   /* full tool names we put in the toolbox (owned) */
     int n_registered;
+    uv_timer_t retry_timer; /* backoff timer for auto-reconnect (lives on runner loop) */
+    int retry_count;        /* consecutive failures, for backoff */
     struct mcp_server *next;
 };
+
+static void start_server(struct mcp_server *s);
 
 static void mcp_tool_priv_free(void *p)
 {
@@ -79,6 +83,7 @@ struct edc_mcp_registry
     struct mcp_server *servers;
     int server_count;
     struct edc_mcp_config *cfg; /* owns all server_cfg entries; freed at teardown */
+    int reconnect_count;        /* total automatic reconnect attempts (tests / panel) */
     bool closing;
 };
 
@@ -280,10 +285,64 @@ static void edc_mcp_backfill_groups(struct edc_scheduler *sched, cJSON *added, s
 }
 
 /* ---- lifecycle ---- */
+/* Drop all tools this server registered (called before a reconnect and at teardown). */
+static void unregister_server_tools(struct mcp_server *s)
+{
+    struct edc_mcp_registry *r = s->registry;
+    for (int i = 0; i < s->n_registered; i++)
+        edc_toolbox_unregister(r->tb, s->registered[i]);
+    for (int i = 0; i < s->n_registered; i++) sdsfree(s->registered[i]);
+    free(s->registered);
+    s->registered = NULL;
+    s->n_registered = 0;
+}
+
+/* Backoff reconnect: 1s, 2s, 4s ... capped at 60s. */
+static void on_retry_timer(uv_timer_t *timer)
+{
+    struct mcp_server *s = (struct mcp_server *)timer->data;
+    if (s->registry->closing || !s->cfg->enabled)
+        return;
+    s->registry->reconnect_count++;
+    log_info("mcp: reconnecting '%s' (attempt %d)", s->cfg->name, s->retry_count + 1);
+    start_server(s);
+}
+
+/* Disconnected from the server: drop its tools and arm a backoff reconnect. Called on the
+ * runner thread through the transport bridge. */
+static void on_server_disconnect(void *ctx, const char *reason)
+{
+    struct mcp_server *s = (struct mcp_server *)ctx;
+    if (s->registry->closing)
+        return;
+    log_warn("mcp: server '%s' disconnected: %s", s->cfg->name, reason ? reason : "?");
+    unregister_server_tools(s);
+    s->retry_count++;
+    int delay_ms = 1000;
+    for (int i = 1; i < s->retry_count && delay_ms < 60000; i++) delay_ms *= 2;
+    if (delay_ms > 60000) delay_ms = 60000;
+    uv_timer_start(&s->retry_timer, on_retry_timer, (uint64_t)delay_ms, 0);
+}
+
 static void start_server(struct mcp_server *s)
 {
     struct edc_mcp_registry *r = s->registry;
     struct edc_mcp_server_cfg *cfg = s->cfg;
+    /* A reconnect rebuilds everything: drop the dead transport/client and stale tools first. */
+    if (s->client)
+    {
+        edc_mcp_client_set_disconnect_cb(s->client, NULL, NULL); /* no callback during teardown */
+        edc_mcp_client_free(s->client);
+        s->client = NULL;
+    }
+    if (s->transport)
+    {
+        edc_mcp_transport_free(s->transport);
+        s->transport = NULL;
+    }
+    unregister_server_tools(s);
+    uv_timer_stop(&s->retry_timer);
+
     struct edc_mcp_transport *t = NULL;
     if (cfg->transport == EDC_MCP_TRANSPORT_HTTP)
     {
@@ -306,9 +365,13 @@ static void start_server(struct mcp_server *s)
     }
     s->transport = t;
     s->client = edc_mcp_client_new(t, "2025-06-18", on_tools, on_call, s);
+    edc_mcp_client_set_disconnect_cb(s->client, on_server_disconnect, s);
     /* client_new rebinds the transport callbacks to itself. */
     edc_mcp_client_start(s->client);
     s->state = edc_mcp_client_state(s->client);
+    /* A successful start resets backoff (the next disconnect starts from 1s again). The tools
+     * callback will signal full readiness; we optimistically clear the count here. */
+    s->retry_count = 0;
 }
 
 struct edc_mcp_registry *edc_mcp_registry_new(uv_loop_t *loop, struct edc_config *conf,
@@ -352,6 +415,8 @@ struct edc_mcp_registry *edc_mcp_registry_new(uv_loop_t *loop, struct edc_config
         struct mcp_server *s = calloc(1, sizeof(*s));
         s->cfg = sc;
         s->registry = r;
+        s->retry_timer.data = s;
+        uv_timer_init(r->loop, &s->retry_timer);
         s->label = sdscatprintf(sdsempty(), "%s (%s)", sc->name,
                                 sc->transport == EDC_MCP_TRANSPORT_HTTP ? "http" : "stdio");
         log_info("mcp: configuring server %s (%s)", sc->name, s->label);
@@ -383,11 +448,15 @@ void edc_mcp_registry_free(struct edc_mcp_registry *r)
     for (struct mcp_server *s = r->servers; s;)
     {
         struct mcp_server *next = s->next;
-        for (int i = 0; i < s->n_registered; i++)
-            edc_toolbox_unregister(r->tb, s->registered[i]);
-        for (int i = 0; i < s->n_registered; i++) sdsfree(s->registered[i]);
-        free(s->registered);
-        if (s->client) edc_mcp_client_free(s->client);
+        uv_timer_stop(&s->retry_timer);
+        if (!uv_is_closing((uv_handle_t *)&s->retry_timer))
+            uv_close((uv_handle_t *)&s->retry_timer, NULL); /* NULL cb: no access to s after free */
+        unregister_server_tools(s);
+        if (s->client)
+        {
+            edc_mcp_client_set_disconnect_cb(s->client, NULL, NULL);
+            edc_mcp_client_free(s->client);
+        }
         if (s->transport) edc_mcp_transport_free(s->transport);
         sdsfree(s->label);
         /* s->cfg points into r->cfg->servers; freed once below, not per server. */
@@ -405,10 +474,7 @@ void edc_mcp_registry_reconnect(struct edc_mcp_registry *r, const char *name)
     for (struct mcp_server *s = r->servers; s; s = s->next)
         if (strcmp(s->cfg->name, name) == 0)
         {
-            if (s->client) edc_mcp_client_free(s->client);
-            if (s->transport) edc_mcp_transport_free(s->transport);
-            s->client = NULL;
-            s->transport = NULL;
+            /* start_server tears down the old client/transport/tools itself. */
             start_server(s);
             return;
         }
@@ -423,13 +489,13 @@ void edc_mcp_registry_set_enabled(struct edc_mcp_registry *r, const char *name, 
             s->cfg->enabled = enabled;
             if (!enabled)
             {
-                for (int i = 0; i < s->n_registered; i++)
-                    edc_toolbox_unregister(r->tb, s->registered[i]);
-                for (int i = 0; i < s->n_registered; i++) sdsfree(s->registered[i]);
-                free(s->registered);
-                s->registered = NULL;
-                s->n_registered = 0;
-                if (s->client) edc_mcp_client_free(s->client);
+                uv_timer_stop(&s->retry_timer); /* no reconnect while disabled */
+                unregister_server_tools(s);
+                if (s->client)
+                {
+                    edc_mcp_client_set_disconnect_cb(s->client, NULL, NULL);
+                    edc_mcp_client_free(s->client);
+                }
                 if (s->transport) edc_mcp_transport_free(s->transport);
                 s->client = NULL;
                 s->transport = NULL;
@@ -463,4 +529,9 @@ sds edc_mcp_registry_status(struct edc_mcp_registry *r)
 int edc_mcp_registry_server_count(struct edc_mcp_registry *r)
 {
     return r ? r->server_count : 0;
+}
+
+int edc_mcp_registry_reconnect_count(struct edc_mcp_registry *r)
+{
+    return r ? r->reconnect_count : 0;
 }

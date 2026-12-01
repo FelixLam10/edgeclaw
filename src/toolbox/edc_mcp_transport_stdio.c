@@ -231,6 +231,8 @@ static void on_stdout(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
             }
             inflight_finish(im, node);
         }
+        if (!im->closing)
+            edc_mcp_transport_enqueue_disconnect(im->transport, "stdio server exited");
         return;
     }
     if (buf && buf->base)

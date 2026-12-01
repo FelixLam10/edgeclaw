@@ -24,6 +24,12 @@ struct notify_node
     struct notify_node *next;
 };
 
+struct disconnect_node
+{
+    sds reason; /* owned copy */
+    struct disconnect_node *next;
+};
+
 struct edc_mcp_transport
 {
     uv_loop_t *loop;
@@ -31,10 +37,12 @@ struct edc_mcp_transport
     uv_mutex_t queue_lock; /* guards both queues */
     struct reply_node *replies;
     struct notify_node *notifies;
+    struct disconnect_node *disconnects;
     bool closing;
 
     edc_mcp_reply_fn reply_fn;
     edc_mcp_notify_fn notify_fn;
+    edc_mcp_disconnect_fn disconnect_fn;
     void *ctx;
 
     /* subclass hooks (types from edc_mcp_transport_internal.h) */
@@ -107,6 +115,30 @@ bool edc_mcp_transport_enqueue_notify(struct edc_mcp_transport *t, const char *m
     return true;
 }
 
+bool edc_mcp_transport_enqueue_disconnect(struct edc_mcp_transport *t, const char *reason)
+{
+    if (!t || !t->disconnect_fn)
+        return false;
+    uv_mutex_lock(&t->queue_lock);
+    if (t->closing)
+    {
+        uv_mutex_unlock(&t->queue_lock);
+        return false;
+    }
+    struct disconnect_node *node = calloc(1, sizeof(*node));
+    if (!node)
+    {
+        uv_mutex_unlock(&t->queue_lock);
+        return false;
+    }
+    node->reason = sdsnew(reason ? reason : "disconnected");
+    node->next = t->disconnects;
+    t->disconnects = node;
+    uv_mutex_unlock(&t->queue_lock);
+    uv_async_send(&t->async);
+    return true;
+}
+
 /* Runner thread only. */
 static void on_async(uv_async_t *handle)
 {
@@ -119,12 +151,14 @@ static void on_async(uv_async_t *handle)
     t->notifies = NULL;
     struct reply_node *r = t->replies;
     t->replies = NULL;
+    struct disconnect_node *d = t->disconnects;
+    t->disconnects = NULL;
     uv_mutex_unlock(&t->queue_lock);
 
     for (struct notify_node *cur = n; cur;)
     {
         struct notify_node *next = cur->next;
-        t->notify_fn(t->ctx, cur->method, cur->params);
+        if (t->notify_fn) t->notify_fn(t->ctx, cur->method, cur->params);
         sdsfree(cur->method);
         if (cur->params)
             cJSON_Delete(cur->params);
@@ -134,8 +168,16 @@ static void on_async(uv_async_t *handle)
     for (struct reply_node *cur = r; cur;)
     {
         struct reply_node *next = cur->next;
-        t->reply_fn(t->ctx, cur->reply);
+        if (t->reply_fn) t->reply_fn(t->ctx, cur->reply);
         edc_mcp_reply_free(cur->reply);
+        free(cur);
+        cur = next;
+    }
+    for (struct disconnect_node *cur = d; cur;)
+    {
+        struct disconnect_node *next = cur->next;
+        if (t->disconnect_fn) t->disconnect_fn(t->ctx, cur->reason);
+        sdsfree(cur->reason);
         free(cur);
         cur = next;
     }
@@ -185,6 +227,8 @@ void edc_mcp_transport_base_free(struct edc_mcp_transport *t)
     t->replies = NULL;
     struct notify_node *n = t->notifies;
     t->notifies = NULL;
+    struct disconnect_node *d = t->disconnects;
+    t->disconnects = NULL;
     uv_mutex_unlock(&t->queue_lock);
     if (t->close_fn)
         t->close_fn(t);
@@ -201,6 +245,13 @@ void edc_mcp_transport_base_free(struct edc_mcp_transport *t)
         sdsfree(cur->method);
         if (cur->params)
             cJSON_Delete(cur->params);
+        free(cur);
+        cur = next;
+    }
+    for (struct disconnect_node *cur = d; cur;)
+    {
+        struct disconnect_node *next = cur->next;
+        sdsfree(cur->reason);
         free(cur);
         cur = next;
     }
@@ -224,13 +275,14 @@ void edc_mcp_transport_cancel(struct edc_mcp_transport *t, int64_t id)
 }
 
 void edc_mcp_transport_set_callbacks(struct edc_mcp_transport *t, edc_mcp_reply_fn reply_fn,
-                                     edc_mcp_notify_fn notify_fn, void *ctx)
+                                     edc_mcp_notify_fn notify_fn, edc_mcp_disconnect_fn disconnect_fn, void *ctx)
 {
     if (!t)
         return;
     uv_mutex_lock(&t->queue_lock);
     t->reply_fn = reply_fn;
     t->notify_fn = notify_fn;
+    t->disconnect_fn = disconnect_fn;
     t->ctx = ctx;
     uv_mutex_unlock(&t->queue_lock);
 }

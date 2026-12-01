@@ -39,6 +39,8 @@ struct edc_mcp_client
 
     edc_mcp_tools_fn tools_fn;
     edc_mcp_call_fn call_fn;
+    edc_mcp_disconnected_fn disconnect_cb;
+    void *disconnect_ctx;
     void *ctx;
 };
 
@@ -208,6 +210,26 @@ static void on_notify(void *ctx, const char *method, cJSON *params)
         edc_mcp_client_refresh_tools(c);
 }
 
+static void on_disconnect(void *ctx, const char *reason)
+{
+    struct edc_mcp_client *c = (struct edc_mcp_client *)ctx;
+    if (!c || c->state == EDC_MCP_CLIENT_DISCONNECTED)
+        return;
+    /* Drop every pending request: they will never be answered by a dead server. */
+    struct pending *p = c->pending;
+    while (p)
+    {
+        struct pending *next = p->next;
+        if (p->kind == PENDING_CALL && c->call_fn)
+            c->call_fn(c->ctx, p->id, NULL, reason);
+        pending_remove_free(c, p);
+        p = next;
+    }
+    c->state = EDC_MCP_CLIENT_FAILED;
+    if (c->disconnect_cb)
+        c->disconnect_cb(c->disconnect_ctx, reason);
+}
+
 struct edc_mcp_client *edc_mcp_client_new(struct edc_mcp_transport *transport, const char *protocol_version,
                                           edc_mcp_tools_fn tools_fn, edc_mcp_call_fn call_fn, void *ctx)
 {
@@ -221,7 +243,7 @@ struct edc_mcp_client *edc_mcp_client_new(struct edc_mcp_transport *transport, c
     c->ctx = ctx;
     c->state = EDC_MCP_CLIENT_DISCONNECTED;
     /* Bind the transport to this client: replies/notifications now drive our state machine. */
-    edc_mcp_transport_set_callbacks(transport, on_reply, on_notify, c);
+    edc_mcp_transport_set_callbacks(transport, on_reply, on_notify, on_disconnect, c);
     return c;
 }
 
@@ -299,6 +321,14 @@ void edc_mcp_client_refresh_tools(struct edc_mcp_client *c)
     p->next = c->pending;
     c->pending = p;
     send_list_page(c, p);
+}
+
+void edc_mcp_client_set_disconnect_cb(struct edc_mcp_client *c, edc_mcp_disconnected_fn fn, void *ctx)
+{
+    if (!c)
+        return;
+    c->disconnect_cb = fn;
+    c->disconnect_ctx = ctx;
 }
 
 enum edc_mcp_client_state edc_mcp_client_state(struct edc_mcp_client *c)

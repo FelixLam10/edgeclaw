@@ -36,6 +36,8 @@ static const char *kServer =
     "        res={'tools':[{'name':'hello','description':'say hello',"
     "'inputSchema':{'type':'object','properties':{'who':{'type':'string'}},'required':['who']}}]}\n"
     "    elif m=='tools/call':\n"
+    "        if (req.get('params',{}).get('arguments') or {}).get('who')=='crash':\n"
+    "            sys.exit(1)\n"
     "        res={'content':[{'type':'text','text':'hello-world'}],'isError':False}\n"
     "    else:\n"
     "        continue\n"
@@ -119,6 +121,32 @@ int main(void)
             }
             CHECK(seen_call && got_text && strcmp(got_text, "hello-world") == 0,
                   "tool call returned server result: '%s'", got_text ? got_text : "(null)");
+            free(ctx);
+            if (got_text) sdsfree(got_text); got_text = NULL;
+
+            /* Crash the server: who=crash makes it exit. The transport reports a disconnect,
+             * the registry drops its tools and reconnects after backoff, and the tool reappears. */
+            printf("\n-- auto-reconnect after server crash\n");
+            seen_call = false;
+            ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            cJSON *crash = cJSON_CreateObject();
+            cJSON_AddStringToObject(crash, "who", "crash");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", crash, tool_done);
+            cJSON_Delete(crash);
+            /* Wait up to 3s for the 1s-backoff reconnect and tool re-registration. */
+            for (int i = 0; i < 300 && edc_mcp_registry_reconnect_count(r) == 0; i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            for (int i = 0; i < 100 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(edc_mcp_registry_reconnect_count(r) >= 1, "registry auto-reconnected (count=%d)",
+                  edc_mcp_registry_reconnect_count(r));
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") != NULL, "tool re-registered after reconnect");
             free(ctx);
             if (got_text) sdsfree(got_text);
         }
