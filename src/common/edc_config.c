@@ -618,6 +618,17 @@ struct edc_config *edc_config_load(const char *edc_home)
     if (svc_enabled && cJSON_IsBool(svc_enabled))
         config->services_enabled = cJSON_IsTrue(svc_enabled);
 
+    /* Automatic session-memo extraction. DEFAULT OFF: tasks can record durable knowledge
+     * themselves via `memory_write`, so the idle-time background extraction is opt-in now.
+     * config.json's top-level `memo_extract: true` turns it on persistently; --memo-extract
+     * / --no-memo-extract on the command line override it for this run only (see
+     * edc_app_new). Only the automatic path is gated -- manual `/session memo` curation
+     * and fold-chained curation still work regardless. */
+    config->memo_extract = false;
+    cJSON *memo_extract = cJSON_GetObjectItem(conf, "memo_extract");
+    if (memo_extract && cJSON_IsBool(memo_extract))
+        config->memo_extract = cJSON_IsTrue(memo_extract);
+
     /* Update check, top-level "update_check" (bool, defaults on) and "update_channel"
      * ("stable" | "pre", defaults stable). Anything unrecognised falls back to the default
      * rather than failing the load: a config typo must not keep the app from starting, and

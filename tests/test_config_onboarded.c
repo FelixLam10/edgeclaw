@@ -65,6 +65,8 @@ int main(void)
     struct edc_config *cfg = edc_config_load(home);
     T_CHECK(cfg != NULL, "config loads");
     T_CHECK(cfg && !cfg->onboarded, "fresh config => onboarded = false");
+    /* Automatic session-memo extraction is opt-in: a fresh config leaves it OFF. */
+    T_CHECK(cfg && !cfg->memo_extract, "fresh config => memo_extract = false (opt-in default off)");
     edc_config_free(cfg);
 
     /* set_onboarded persists AND updates the live config. */

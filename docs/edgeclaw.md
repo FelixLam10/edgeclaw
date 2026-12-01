@@ -45,10 +45,14 @@ Command-line options, all answered before the configuration or the database is t
 so they work even when the binary cannot start: `--version` (version, schema, build time
 and platform), `--help` / `-h` (usage), `--update-check` (ask the release list and report
 what it found, plus `--pre` to include pre-releases and `--current <ver>` to compare
-against a version other than this build's), and the sandbox override — `--no-sandbox` or
+against a version other than this build's), the sandbox override — `--no-sandbox` or
 `--sandbox=off` to disable it for this run, `--sandbox` or `--sandbox=on` to force it on
-where the platform allows. None of them writes `config.json`. With no arguments it starts
-the interface.
+where the platform allows — and the session-memo extraction override — `--memo-extract` to
+enable the automatic background extraction for this run, `--no-memo-extract` to force it
+off. Automatic session-memo extraction is **off by default**: tasks can record durable
+knowledge themselves with `memory_write`, so the idle-time extractor is opt-in; set
+`"memo_extract": true` in `config.json` to persist it across runs. None of the flags writes
+`config.json`. With no arguments it starts the interface.
 
 While the input starts with `/`, a completion list hangs just below it: `↑`/`↓` move
 the selection, `Tab` completes it, `Esc` dismisses it. `Enter` sends what you typed —

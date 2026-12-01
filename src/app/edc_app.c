@@ -219,7 +219,7 @@ edc_actor_t *edc_app_channel_actor(const struct edc_app *app)
     return app ? app->channel_actor : NULL;
 }
 
-struct edc_app *edc_app_new(bool setup, int sandbox_override)
+struct edc_app *edc_app_new(bool setup, int sandbox_override, int memo_extract_override)
 {
     sds edc_home = edc_config_resolve_bc_home();
 
@@ -251,6 +251,11 @@ struct edc_app *edc_app_new(bool setup, int sandbox_override)
 
     if (sandbox_override >= 0)
         app->config->enable_sandbox = (sandbox_override != 0);
+
+    /* Per-run override for the automatic session-memo extraction (--memo-extract /
+     * --no-memo-extract). -1 keeps whatever config.json said (default off); never persisted. */
+    if (memo_extract_override >= 0)
+        app->config->memo_extract = (memo_extract_override != 0);
 
     /* "Forced on" cannot be honoured without a backend: say so, do not pretend. */
     if (app->config->enable_sandbox && !edc_platform_has_sandbox())

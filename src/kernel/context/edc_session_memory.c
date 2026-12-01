@@ -1594,6 +1594,15 @@ bool edc_session_memory_extract_try(struct edc_scheduler *sched, struct edc_sess
     if (!sched || !sessions)
         return false;
 
+    /* Automatic session-memo extraction is OPT-IN (default off). Tasks can record durable
+     * knowledge themselves via memory_write, so the idle-time background extract is no
+     * longer a requirement. This is the single choke point for the automatic path -- both
+     * the extract-scan timer service and the post-task-advance hook come through here -- so
+     * gating here covers the whole mechanism. Manual `/session memo` curation/compact and
+     * fold-chained curation take different paths and are unaffected. */
+    if (!conf || !conf->memo_extract)
+        return false;
+
     time_t now = time(NULL);
     struct edc_session_manager *sm = sessions;
     for (int si = 0; si < sm->session_count; si++)

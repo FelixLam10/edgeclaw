@@ -47,6 +47,15 @@ OPTIONS
              kernel sandbox backend these have no effect; see the sandbox
              section.
 
+     --memo-extract, --no-memo-extract
+             Enable or disable, for this run only, the automatic background
+             extraction of idle groups' history into session memory.  This
+             mechanism is OFF by default: tasks can record durable knowledge
+             themselves with memory_write, so it is opt-in.  Set
+             "memo_extract": true in config.json to persist it across runs;
+             neither flag writes config.json.  Manual /session memo curation
+             and fold-chained curation are unaffected by these flags.
+
      With no arguments it starts the interactive interface.  On first run,
      when config.json does not exist, it is created with defaults.
 

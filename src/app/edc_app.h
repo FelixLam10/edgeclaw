@@ -21,8 +21,10 @@ struct edc_actor;
 struct edc_config;
 
 /* |sandbox_override|: -1 = keep the persisted value, 0 = force off, 1 = force on. Per-run,
- * not persisted. */
-extern struct edc_app *edc_app_new(bool setup, int sandbox_override);
+ * not persisted.
+ * |memo_extract_override|: -1 = keep the persisted config.json value (default off),
+ * 0 = force automatic session-memo extraction off, 1 = force it on, for this run only. */
+extern struct edc_app *edc_app_new(bool setup, int sandbox_override, int memo_extract_override);
 
 /* |tag| is only valid for the duration of the call. Runs on the actor-loop thread: an
  * observer must marshal to its own thread and must not block. */

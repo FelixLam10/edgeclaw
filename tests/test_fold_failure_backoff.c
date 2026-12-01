@@ -69,6 +69,9 @@ static struct edc_config *make_config(void)
 {
     struct edc_config *cfg = g_new0(struct edc_config, 1);
     cfg->workspace = sdsnew(edc_test_workspace());
+    /* Automatic extraction is opt-in now (default off): this test exercises the extract
+     * path, so enable it explicitly. */
+    cfg->memo_extract = true;
     return cfg;
 }
 
