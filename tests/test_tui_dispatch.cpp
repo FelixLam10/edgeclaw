@@ -505,6 +505,63 @@ void TestFocusInRestoresCaret(edc::TUIWindow &win)
     Check(Has(FrameOf(win), "Type a message"), "提交后输入框清空（占位符回来）");
 }
 
+int RowOf(const std::string &frame, const std::string &needle);
+
+// Alt+Enter 在输入框里应插入真实换行，而不是提交/被吞掉。终端把 Alt+Enter 编成好几种
+// 键序列，全部都要变成草稿里的 '\n'：
+//   - ESC+CR (raw 模式 Enter=CR) / ESC+LF：ftxui 合成 Special({27,13/10})
+//   - kitty CSI-u：ESC [ 13 ; 3 u（3=Alt），以及 13;3:3u 扩展形式
+//   - xterm modifyOtherKeys：ESC [ 27 ; 3 ; 13 ~
+// 键序列以 Event::Special 的原始字节喂进窗口（与 ftxui 解析出来的一致）。
+void TestAltEnterInsertsNewline(edc::TUIWindow &win)
+{
+    std::cout << "Alt+Enter 在输入框里插入换行\n";
+
+    struct Encoding
+    {
+        const char *name;
+        std::string bytes;
+    };
+    const Encoding encodings[] = {
+        {"ESC+CR", std::string({27, 13})},
+        {"ESC+LF", std::string({27, 10})},
+        {"kitty CSI-u 13;3u", "\x1b[13;3u"},
+        {"kitty CSI-u >13;3u", "\x1b[>13;3u"},
+        {"kitty CSI-u 13;3:3u", "\x1b[13;3:3u"},
+        {"xterm modifyOtherKeys", "\x1b[27;3;13~"},
+    };
+
+    int idx = 0;
+    for (const auto &enc : encodings)
+    {
+        const std::string tag = "ALT_" + std::to_string(idx);
+        const std::string first = tag + "_ONE";
+        const std::string second = tag + "_TWO";
+        ++idx;
+
+        // 清掉上一条用例的草稿，确保断言针对新草稿。
+        win.OnEvent(::ftxui::Event::Return);
+
+        for (char c : first)
+            win.OnEvent(::ftxui::Event::Character(std::string(1, c)));
+
+        const auto alt = ::ftxui::Event::Special(enc.bytes);
+        Check(win.OnEvent(alt), (std::string("Alt+Enter(") + enc.name + ") 事件被消费").c_str());
+        for (char c : second)
+            win.OnEvent(::ftxui::Event::Character(std::string(1, c)));
+
+        const std::string frame = FrameOf(win);
+        Check(Has(frame, first) && Has(frame, second),
+              (std::string(enc.name) + ": 两行草稿都在").c_str());
+        // 若没插入换行，两行会拼在同一行。
+        Check(RowOf(frame, second) > RowOf(frame, first),
+              (std::string(enc.name) + ": 第二行在下一行（插入了换行）").c_str());
+    }
+    // 收尾：提交清掉最后一条草稿。
+    win.OnEvent(::ftxui::Event::Return);
+    Check(Has(FrameOf(win), "Type a message"), "最后一条用例提交后输入框清空");
+}
+
 void TestUserInputIsEchoedImmediately(edc::TUIWindow &win)
 {
     std::cout << "用户输入立刻回显（归属不由前端管）\n";
@@ -1226,6 +1283,7 @@ int main()
     TestKindRouting(win);
     TestUnknownMessageIgnored(win);
     TestFocusInRestoresCaret(win);
+    TestAltEnterInsertsNewline(win);
     TestUserInputIsEchoedImmediately(win);
     TestTaskHistoryPayloadBecomesBubbles(win);
     TestHistoryMarksTaskRead(win);
