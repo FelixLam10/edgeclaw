@@ -137,6 +137,36 @@ static void test_invalid()
     write_mcp("{not json");
     CHECK(edc_mcp_config_load(g_dir, &error) == NULL && error != NULL, "malformed JSON rejected");
     if (error) { edc_error_free(error); error = NULL; }
+
+    /* Wrong field types. */
+    write_mcp("{\"mcpServers\":{\"x\":{\"url\":\"https://x\",\"headers\":[]}}}");
+    CHECK(edc_mcp_config_load(g_dir, &error) == NULL && error != NULL, "headers must be object");
+    if (error) { edc_error_free(error); error = NULL; }
+    write_mcp("{\"mcpServers\":{\"x\":{\"command\":\"node\",\"args\":{}}}}");
+    CHECK(edc_mcp_config_load(g_dir, &error) == NULL && error != NULL, "args must be array");
+    if (error) { edc_error_free(error); error = NULL; }
+    write_mcp("{\"mcpServers\":{\"x\":{\"command\":\"node\",\"args\":[1,2]}}}");
+    CHECK(edc_mcp_config_load(g_dir, &error) == NULL && error != NULL, "args must be strings");
+    if (error) { edc_error_free(error); error = NULL; }
+    write_mcp("{\"mcpServers\":{\"x\":{\"command\":\"node\",\"env\":[]}}}");
+    CHECK(edc_mcp_config_load(g_dir, &error) == NULL && error != NULL, "env must be object");
+    if (error) { edc_error_free(error); error = NULL; }
+    write_mcp("{\"mcpServers\":{\"x\":{\"url\":42}}}");
+    CHECK(edc_mcp_config_load(g_dir, &error) == NULL && error != NULL, "url must be string");
+    if (error) { edc_error_free(error); error = NULL; }
+
+    /* Valid field variants: enabled:false, direct exposure, bad timeout falls back to default. */
+    write_mcp("{\"mcpServers\":{\"off\":{\"url\":\"https://x\",\"enabled\":false,"
+              "\"exposure\":\"direct\",\"timeout_ms\":-5}}}");
+    struct edc_mcp_config *cfg = edc_mcp_config_load(g_dir, &error);
+    CHECK(cfg != NULL && cfg->count == 1, "valid config with variants loads");
+    if (cfg)
+    {
+        CHECK(!cfg->servers[0].enabled, "enabled:false honoured");
+        CHECK(cfg->servers[0].exposure == EDC_MCP_EXPOSURE_DIRECT, "exposure:direct honoured");
+        CHECK(cfg->servers[0].timeout_ms == 15000, "negative timeout falls back to default");
+        edc_mcp_config_free(cfg);
+    }
 }
 
 int main(void)

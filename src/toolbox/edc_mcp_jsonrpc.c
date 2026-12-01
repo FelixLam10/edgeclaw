@@ -321,7 +321,7 @@ static sds sig_type(sds out, cJSON *schema)
                 if (i)
                     out = sdscat(out, "|");
                 if (cJSON_IsString(v))
-                    out = sdscatsds(out, v->valuestring);
+                    out = sdscat(out, v->valuestring); /* char* is not an sds: sdscatsds would read its header */
                 else
                     out = sdscat(out, "?");
             }

@@ -173,6 +173,41 @@ static void test_sanitize_and_signature()
     sig = edc_mcp_jsonrpc_param_signature(NULL, 0);
     CHECK(sdslen(sig) == 0, "no schema => empty signature");
     sdsfree(sig);
+
+    /* Every type spelling and the enum branches (both the short enum and the >3 cap, plus a
+     * non-string enum value). These are the branches sig_type can take. */
+    schema = cJSON_Parse("{\"type\":\"object\",\"properties\":{"
+        "\"b\":{\"type\":\"boolean\"},"
+        "\"n\":{\"type\":\"number\"},"
+        "\"o\":{\"type\":\"object\"},"
+        "\"e\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]},"
+        "\"long\":{\"type\":\"string\",\"enum\":[\"a\",\"b\",\"c\",\"d\",\"e\"]},"
+        "\"odd\":{\"type\":\"string\",\"enum\":[1,\"x\"]},"
+        "\"u\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]},"
+        "\"arr\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},"
+        "\"any\":{}"
+        "}}");
+    sig = edc_mcp_jsonrpc_param_signature(schema, 0);
+    CHECK(strstr(sig, "b:boolean") != NULL, "boolean type spelled");
+    CHECK(strstr(sig, "n:number") != NULL, "number type spelled");
+    CHECK(strstr(sig, "o:object") != NULL, "object type spelled");
+    CHECK(strstr(sig, "e:string(a|b)") != NULL, "short enum spelled: '%s'", sig);
+    CHECK(strstr(sig, "long:string(a|b|c)") != NULL, "enum capped at 3: '%s'", sig);
+    CHECK(strstr(sig, "odd:string(?|x)") != NULL, "non-string enum value marked: '%s'", sig);
+    CHECK(strstr(sig, "u:union") != NULL, "oneOf => union");
+    CHECK(strstr(sig, "arr:object[]") != NULL, "array of object spelled");
+    CHECK(strstr(sig, "any:any") != NULL, "typeless => any");
+    sdsfree(sig);
+    cJSON_Delete(schema);
+
+    /* Max-length truncation. */
+    schema = cJSON_Parse("{\"type\":\"object\",\"properties\":{"
+        "\"aaaaaaaaaaaaaaaaaaaa\":{\"type\":\"string\"},"
+        "\"bbbbbbbbbbbbbbbbbbbb\":{\"type\":\"string\"}}}");
+    sig = edc_mcp_jsonrpc_param_signature(schema, 20);
+    CHECK(sdslen(sig) <= 20, "signature respects max_len (got %zu)", sdslen(sig));
+    sdsfree(sig);
+    cJSON_Delete(schema);
 }
 
 int main(void)

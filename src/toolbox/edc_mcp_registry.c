@@ -122,7 +122,7 @@ static sds make_tool_name(const char *server, const char *tool)
     char suffix[16];
     snprintf(suffix, sizeof(suffix), "_%08llx", (unsigned long long)(h & 0xffffffffULL));
     sdsrange(name, 0, (ssize_t)(64 - strlen(suffix) - 1));
-    name = sdscatsds(name, suffix);
+    name = sdscat(name, suffix); /* suffix is a char[], not an sds */
     return name;
 }
 
