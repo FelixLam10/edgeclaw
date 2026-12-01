@@ -149,6 +149,31 @@ int main(void)
             CHECK(edc_toolbox_find(tb, "mcp__fake__hello") != NULL, "tool re-registered after reconnect");
             free(ctx);
             if (got_text) sdsfree(got_text);
+
+            /* Manual controls: disable unregisters tools, enable reconnects, reconnect rebuilds.
+             * An unknown name is a no-op (covers the name-miss paths). */
+            printf("\n-- manual registry controls\n");
+            edc_mcp_registry_set_enabled(r, "nosuch", false);
+            edc_mcp_registry_reconnect(r, "nosuch");
+            edc_mcp_registry_set_enabled(r, "fake", false);
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") == NULL, "disable unregisters the tool");
+            edc_mcp_registry_set_enabled(r, "fake", true);
+            for (int i = 0; i < 200 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") != NULL, "enable re-registers the tool");
+            edc_mcp_registry_reconnect(r, "fake");
+            for (int i = 0; i < 200 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") != NULL, "manual reconnect re-registers the tool");
+            sds status = edc_mcp_registry_status(r);
+            CHECK(status && strstr(status, "fake") != NULL, "status lists the server");
+            sdsfree(status);
         }
         edc_mcp_registry_free(r);
     }
