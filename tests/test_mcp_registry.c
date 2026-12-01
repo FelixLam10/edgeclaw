@@ -36,21 +36,26 @@ static const char *kServer =
     "        res={'tools':[{'name':'hello','description':'say hello',"
     "'inputSchema':{'type':'object','properties':{'who':{'type':'string'}},'required':['who']}}]}\n"
     "    elif m=='tools/call':\n"
-    "        if (req.get('params',{}).get('arguments') or {}).get('who')=='crash':\n"
+    "        who=(req.get('params',{}).get('arguments') or {}).get('who')\n"
+    "        if who=='crash':\n"
     "            sys.exit(1)\n"
-    "        res={'content':[{'type':'text','text':'hello-world'}],'isError':False}\n"
+    "        if who=='error':\n"
+    "            res={'content':[{'type':'text','text':'boom'}],'isError':True}\n"
+    "        else:\n"
+    "            res={'content':[{'type':'text','text':'hello-world'}],'isError':False}\n"
     "    else:\n"
     "        continue\n"
     "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':i,'result':res})+'\\n'); sys.stdout.flush()\n";
 
 static bool seen_call = false;
 static sds got_text = NULL;
+static int got_error = 0;
 static void tool_done(struct edc_toolbox_call_ctx *ctx, sds text, EdcError *err)
 {
     (void)ctx;
     seen_call = true;
     if (text) got_text = sdsdup(text);
-    if (err) fprintf(stderr, "    (tool error: %s)\n", err->message);
+    if (err) got_error++;
 }
 
 int main(void)
@@ -121,6 +126,23 @@ int main(void)
             }
             CHECK(seen_call && got_text && strcmp(got_text, "hello-world") == 0,
                   "tool call returned server result: '%s'", got_text ? got_text : "(null)");
+            free(ctx);
+            if (got_text) sdsfree(got_text); got_text = NULL;
+
+            /* A tool-level error (isError:true, still a JSON-RPC success) must reach the caller
+             * as an EdcError, not as a successful result. */
+            seen_call = false; got_error = 0;
+            ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "who", "error");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", args, tool_done);
+            cJSON_Delete(args);
+            for (int i = 0; i < 300 && !seen_call; i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(seen_call && got_error == 1 && got_text == NULL, "isError:true surfaced as EdcError");
             free(ctx);
             if (got_text) sdsfree(got_text); got_text = NULL;
 
