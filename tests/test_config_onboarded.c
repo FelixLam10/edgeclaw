@@ -5,6 +5,7 @@
 
 #include "edc_config.h"
 #include "edc_init_env.h"
+#include <cJSON.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,8 @@ int main(void)
     T_CHECK(cfg && !cfg->onboarded, "fresh config => onboarded = false");
     /* Automatic session-memo extraction is opt-in: a fresh config leaves it OFF. */
     T_CHECK(cfg && !cfg->memo_extract, "fresh config => memo_extract = false (opt-in default off)");
+    /* MCP client is on by default (config.json `mcp.enabled` may turn it off). */
+    T_CHECK(cfg && cfg->mcp_enabled, "fresh config => mcp_enabled = true");
     edc_config_free(cfg);
 
     /* set_onboarded persists AND updates the live config. */
@@ -88,6 +91,36 @@ int main(void)
     T_CHECK(cfg && cfg->llm_api_conf.api_url && cfg->llm_api_conf.api_url[0],
             "other keys survive the edit (api_url still set)");
     edc_config_free(cfg);
+
+    /* mcp.enabled: an explicit false in config.json turns the MCP master switch off. */
+    {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/config.json", home);
+        FILE *f = fopen(path, "rb");
+        T_CHECK(f != NULL, "config.json openable for mcp.enabled edit");
+        if (f)
+        {
+            char buf[16384];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+            cJSON *doc = cJSON_Parse(buf);
+            T_CHECK(doc != NULL, "config.json parses as JSON");
+            if (doc)
+            {
+                cJSON *mcp = cJSON_AddObjectToObject(doc, "mcp");
+                cJSON_AddFalseToObject(mcp, "enabled");
+                char *rendered = cJSON_Print(doc);
+                f = fopen(path, "wb");
+                if (f) { fputs(rendered, f); fclose(f); }
+                cJSON_free(rendered);
+                cJSON_Delete(doc);
+            }
+        }
+        cfg = edc_config_load(home);
+        T_CHECK(cfg && !cfg->mcp_enabled, "mcp.enabled=false honoured");
+        edc_config_free(cfg);
+    }
 
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

@@ -6,6 +6,8 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 cc_library(
     name = "toolbox",
     srcs = [
+        "edc_mcp_config.c",
+        "edc_mcp_jsonrpc.c",
         "edc_output_buf.c",
         "edc_param_types.c",
         "edc_toolbox.c",
@@ -22,6 +24,8 @@ cc_library(
         "edc_toolset.c",
     ],
     hdrs = [
+        "edc_mcp_config.h",
+        "edc_mcp_jsonrpc.h",
         "edc_output_buf.h",
         "edc_param_types.h",
         "edc_toolbox.h",

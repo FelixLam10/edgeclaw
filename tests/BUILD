@@ -1477,6 +1477,7 @@ cc_test(
     srcs = ["test_config_onboarded.c", "test_ws.h", "test_fs_util.h"],
     deps = [
         "//src/common:common",
+        "@cjson//:cjson",
     ],
     linkopts = LINK_OPTS,
 )
@@ -1645,6 +1646,32 @@ cc_test(
     ],
     linkopts = LINK_OPTS,
     target_compatible_with = POSIX_ONLY,
+)
+
+# Pure MCP JSON-RPC 2.0 protocol layer: frame construction, response/notification parsing,
+# CallToolResult -> text, tools/list extraction, description sanitising, param signature.
+cc_test(
+    name = "test_mcp_jsonrpc",
+    srcs = ["test_mcp_jsonrpc.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "@cjson//:cjson",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
+)
+
+# User-level mcp.json parsing: HTTP/stdio entries, $VAR expansion, validation.
+cc_test(
+    name = "test_mcp_config",
+    srcs = ["test_mcp_config.c", "test_fs_util.h"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
 )
 
 # ── TUI 测试（原 src/tui/test_*.cpp，2026-09-15 归拢到 tests/）──────────

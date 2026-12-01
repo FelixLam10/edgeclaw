@@ -1,0 +1,190 @@
+/* test_mcp_jsonrpc: the pure protocol layer for MCP. No network, no server -- every case
+ * feeds a frame or a JSON value straight in and checks the exact output. */
+
+#include "edc_mcp_jsonrpc.h"
+#include "sds.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int g_pass = 0, g_fail = 0;
+#define TEST(name) printf("\n-- %s\n", name)
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { fprintf(stderr, "    FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); g_fail++; } \
+    else { printf("    ok: "); printf(__VA_ARGS__); printf("\n"); g_pass++; } \
+} while (0)
+
+static void test_request_and_notify()
+{
+    TEST("request / notification frames are well-formed JSON-RPC 2.0");
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "name", "search");
+    sds req = edc_mcp_jsonrpc_request(7, "tools/call", params);
+    cJSON *root = cJSON_Parse(req);
+    CHECK(root != NULL, "request parses: %s", req);
+    cJSON *ver = cJSON_GetObjectItem(root, "jsonrpc");
+    cJSON *id = cJSON_GetObjectItem(root, "id");
+    cJSON *method = cJSON_GetObjectItem(root, "method");
+    CHECK(cJSON_IsString(ver) && strcmp(ver->valuestring, "2.0") == 0, "jsonrpc=2.0");
+    CHECK(cJSON_IsNumber(id) && id->valuedouble == 7, "id=7");
+    CHECK(cJSON_IsString(method) && strcmp(method->valuestring, "tools/call") == 0, "method correct");
+    CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(root, "params"), "name") != NULL, "params carried");
+    cJSON_Delete(root);
+    cJSON_Delete(params);
+    sdsfree(req);
+
+    sds note = edc_mcp_jsonrpc_notify("notifications/initialized", NULL);
+    root = cJSON_Parse(note);
+    CHECK(root && !cJSON_GetObjectItem(root, "id"), "notification has no id: %s", note);
+    CHECK(cJSON_GetObjectItem(root, "method") != NULL, "notification has method");
+    cJSON_Delete(root);
+    sdsfree(note);
+}
+
+static void test_lifecycle_helpers()
+{
+    TEST("lifecycle constructors emit the expected methods and fields");
+    sds init = edc_mcp_jsonrpc_initialize(1, "2025-06-18");
+    cJSON *root = cJSON_Parse(init);
+    cJSON *params = root ? cJSON_GetObjectItem(root, "params") : NULL;
+    CHECK(params && cJSON_IsObject(cJSON_GetObjectItem(params, "capabilities")),
+          "initialize capabilities is an object: %s", init);
+    cJSON *ci = params ? cJSON_GetObjectItem(params, "clientInfo") : NULL;
+    CHECK(ci && cJSON_GetObjectItem(ci, "name") != NULL, "clientInfo.name present");
+    cJSON *pv = params ? cJSON_GetObjectItem(params, "protocolVersion") : NULL;
+    CHECK(pv && strcmp(pv->valuestring, "2025-06-18") == 0, "protocolVersion correct");
+    cJSON_Delete(root);
+    sdsfree(init);
+
+    sds tl = edc_mcp_jsonrpc_tools_list(2, "page2");
+    root = cJSON_Parse(tl);
+    params = root ? cJSON_GetObjectItem(root, "params") : NULL;
+    CHECK(params && cJSON_GetObjectItem(params, "cursor") != NULL, "tools/list carries cursor");
+    cJSON_Delete(root);
+    sdsfree(tl);
+
+    tl = edc_mcp_jsonrpc_tools_list(3, NULL);
+    root = cJSON_Parse(tl);
+    CHECK(root && !cJSON_GetObjectItem(root, "params"), "tools/list without cursor has no params");
+    cJSON_Delete(root);
+    sdsfree(tl);
+
+    cJSON *args = cJSON_CreateObject();
+    cJSON_AddNumberToObject(args, "limit", 5);
+    sds call = edc_mcp_jsonrpc_tools_call(4, "search", args);
+    root = cJSON_Parse(call);
+    params = root ? cJSON_GetObjectItem(root, "params") : NULL;
+    CHECK(params && cJSON_GetObjectItem(params, "arguments") != NULL, "tools/call carries arguments");
+    cJSON_Delete(root);
+    cJSON_Delete(args);
+    sdsfree(call);
+
+    sds canc = edc_mcp_jsonrpc_cancelled(9);
+    root = cJSON_Parse(canc);
+    CHECK(root && !cJSON_GetObjectItem(root, "id") &&
+          cJSON_GetObjectItem(root, "method") != NULL, "cancelled is a notification: %s", canc);
+    cJSON_Delete(root);
+    sdsfree(canc);
+}
+
+static void test_parse_classify()
+{
+    TEST("parse, classify and id extraction");
+    const char *good = "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"x\":1}}";
+    cJSON *root = edc_mcp_jsonrpc_parse(good, strlen(good));
+    CHECK(root != NULL, "valid response parses");
+    CHECK(edc_mcp_jsonrpc_is_response(root), "classified as response");
+    CHECK(!edc_mcp_jsonrpc_is_notification(root), "not a notification");
+    int64_t id = -1;
+    CHECK(edc_mcp_jsonrpc_response_id(root, &id) && id == 12, "id extracted = %lld", (long long)id);
+    CHECK(edc_mcp_jsonrpc_result(root) != NULL && edc_mcp_jsonrpc_error(root) == NULL, "result, no error");
+    cJSON_Delete(root);
+
+    const char *bad = "{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}";
+    CHECK(edc_mcp_jsonrpc_parse(bad, strlen(bad)) == NULL, "non-2.0 frame refused");
+    const char *junk = "not json";
+    CHECK(edc_mcp_jsonrpc_parse(junk, strlen(junk)) == NULL, "garbage refused");
+
+    const char *err = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"no method\"}}";
+    root = edc_mcp_jsonrpc_parse(err, strlen(err));
+    cJSON *e = edc_mcp_jsonrpc_error(root);
+    int code = 0;
+    const char *msg = edc_mcp_jsonrpc_error_message(e, &code);
+    CHECK(msg && strcmp(msg, "no method") == 0 && code == -32601, "error code/message extracted");
+    CHECK(edc_mcp_jsonrpc_result(root) == NULL, "no result on error");
+    cJSON_Delete(root);
+}
+
+static void test_content_to_text()
+{
+    TEST("CallToolResult content blocks become text with markers");
+    cJSON *result = cJSON_Parse("{\"content\":["
+        "{\"type\":\"text\",\"text\":\"line1\"},"
+        "{\"type\":\"text\",\"text\":\"line2\"},"
+        "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"xxx\"},"
+        "{\"type\":\"resource\",\"uri\":\"file:///x\",\"text\":\"ignored\"}"
+        "],\"isError\":true}");
+    bool is_error = false;
+    sds text = edc_mcp_jsonrpc_content_to_text(result, &is_error);
+    CHECK(is_error, "isError flag surfaced");
+    CHECK(strcmp(text, "line1\nline2\n[image omitted: image/png]\n[resource file:///x]") == 0,
+          "text joined with markers: '%s'", text);
+    sdsfree(text);
+    cJSON_Delete(result);
+}
+
+static void test_tools_and_cursor()
+{
+    TEST("tools/list result: tools array and nextCursor");
+    cJSON *result = cJSON_Parse("{\"tools\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"nextCursor\":\"p2\"}");
+    cJSON *tools = edc_mcp_jsonrpc_tools_from_list(result);
+    CHECK(tools && cJSON_GetArraySize(tools) == 2, "two tools extracted");
+    const char *cur = edc_mcp_jsonrpc_next_cursor(result);
+    CHECK(cur && strcmp(cur, "p2") == 0, "cursor extracted");
+    cJSON_Delete(result);
+
+    result = cJSON_Parse("{\"tools\":[]}");
+    CHECK(edc_mcp_jsonrpc_tools_from_list(result) != NULL, "empty tools array is still an array");
+    CHECK(edc_mcp_jsonrpc_next_cursor(result) == NULL, "no cursor => NULL");
+    cJSON_Delete(result);
+}
+
+static void test_sanitize_and_signature()
+{
+    TEST("description sanitising and parameter signature");
+    sds clean = edc_mcp_jsonrpc_sanitize_description("  hello\nworld\t!  ", 0);
+    CHECK(strcmp(clean, "hello world !") == 0, "control chars collapsed: '%s'", clean);
+    sdsfree(clean);
+
+    cJSON *schema = cJSON_Parse("{\"type\":\"object\",\"properties\":{"
+        "\"query\":{\"type\":\"string\"},"
+        "\"limit\":{\"type\":\"integer\"},"
+        "\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
+        "\"folder\":{\"type\":\"string\"}"
+        "},\"required\":[\"query\"]}");
+    sds sig = edc_mcp_jsonrpc_param_signature(schema, 0);
+    CHECK(strstr(sig, "query:string*") != NULL, "required param marked with *: '%s'", sig);
+    CHECK(strstr(sig, "limit:integer") != NULL, "integer type spelled");
+    CHECK(strstr(sig, "tags:string[]") != NULL, "array item type");
+    CHECK(strstr(sig, "folder:string") != NULL, "optional param no star");
+    sdsfree(sig);
+    cJSON_Delete(schema);
+
+    sig = edc_mcp_jsonrpc_param_signature(NULL, 0);
+    CHECK(sdslen(sig) == 0, "no schema => empty signature");
+    sdsfree(sig);
+}
+
+int main(void)
+{
+    setbuf(stdout, NULL);
+    printf("test_mcp_jsonrpc\n");
+    test_request_and_notify();
+    test_lifecycle_helpers();
+    test_parse_classify();
+    test_content_to_text();
+    test_tools_and_cursor();
+    test_sanitize_and_signature();
+    printf("\n=== %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
