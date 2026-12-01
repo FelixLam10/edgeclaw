@@ -1676,6 +1676,19 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 
+# High-concurrency pressure on both HTTPS clients (run under --config=asan).
+cc_test(
+    name = "test_https_stress",
+    srcs = ["test_https_stress.c"],
+    deps = [
+        "//src/common:common",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
 # Dedicated SSE GET client: long-lived event-stream parsing and session-id propagation.
 cc_test(
     name = "test_https_sse_client",
