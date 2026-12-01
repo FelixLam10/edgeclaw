@@ -223,6 +223,18 @@ void edc_mcp_transport_cancel(struct edc_mcp_transport *t, int64_t id)
         t->cancel_fn(t, id);
 }
 
+void edc_mcp_transport_set_callbacks(struct edc_mcp_transport *t, edc_mcp_reply_fn reply_fn,
+                                     edc_mcp_notify_fn notify_fn, void *ctx)
+{
+    if (!t)
+        return;
+    uv_mutex_lock(&t->queue_lock);
+    t->reply_fn = reply_fn;
+    t->notify_fn = notify_fn;
+    t->ctx = ctx;
+    uv_mutex_unlock(&t->queue_lock);
+}
+
 void edc_mcp_transport_set_impl(struct edc_mcp_transport *t, void *impl, mcp_transport_send_fn send_fn,
                                 mcp_transport_cancel_fn cancel_fn, mcp_transport_close_fn close_fn)
 {

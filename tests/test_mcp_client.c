@@ -1,0 +1,144 @@
+/* test_mcp_client: the transport-agnostic state machine. A fake transport records the frames
+ * the client sends; the test injects replies (via the test seam) to drive initialize -> tools/list
+ * -> tools/call, and asserts the client emits the right frames and callbacks. */
+
+#include "edc_mcp_client.h"
+#include "edc_mcp_transport_internal.h"
+#include "edc_mcp_jsonrpc.h"
+#include "sds.h"
+#include "uv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { fprintf(stderr, "    FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); g_fail++; } \
+    else { printf("    ok: "); printf(__VA_ARGS__); printf("\n"); g_pass++; } \
+} while (0)
+
+/* ---- fake transport: records sent frames ---- */
+struct fake
+{
+    sds frames[16];
+    int nframes;
+    struct edc_mcp_transport *t;
+};
+static void fake_send(struct edc_mcp_transport *t, const char *frame)
+{
+    struct fake *f = (struct fake *)edc_mcp_transport_impl(t);
+    if (f->nframes < 16) f->frames[f->nframes++] = sdsnew(frame);
+}
+static void fake_cancel(struct edc_mcp_transport *t, int64_t id) { (void)t; (void)id; }
+static void fake_close(struct edc_mcp_transport *t)
+{
+    struct fake *f = (struct fake *)edc_mcp_transport_impl(t);
+    for (int i = 0; i < f->nframes; i++) sdsfree(f->frames[i]);
+    free(f);
+}
+
+/* ---- client callbacks ---- */
+struct observed
+{
+    int tools_calls;   /* how many times tools_fn fired */
+    int tool_count;
+    char first_desc[256]; /* description of the first tool in the latest list */
+    int result_calls;
+    int result_ok;
+};
+static void on_tools(void *ctx, struct edc_mcp_client *client, struct edc_mcp_tool_list *list)
+{
+    (void)client;
+    struct observed *o = ctx;
+    o->tools_calls++;
+    o->tool_count = list->count;
+    o->first_desc[0] = '\0';
+    if (list->count > 0 && list->tools[0].description)
+        snprintf(o->first_desc, sizeof(o->first_desc), "%s", list->tools[0].description);
+}
+static void on_call(void *ctx, int64_t id, cJSON *result, const char *error)
+{
+    (void)id; (void)error;
+    struct observed *o = ctx;
+    o->result_calls++;
+    if (result && cJSON_IsTrue(cJSON_GetObjectItem(result, "ok")))
+        o->result_ok++;
+}
+
+static struct edc_mcp_reply *reply_with_result(int64_t id, const char *result_json)
+{
+    struct edc_mcp_reply *r = calloc(1, sizeof(*r));
+    r->id = id;
+    r->result = cJSON_Parse(result_json);
+    return r;
+}
+
+int main(void)
+{
+    setbuf(stdout, NULL);
+    printf("test_mcp_client\n");
+    uv_loop_t loop;
+    uv_loop_init(&loop);
+
+    struct observed o;
+    memset(&o, 0, sizeof(o));
+    struct fake *f = calloc(1, sizeof(*f));
+    struct edc_mcp_transport *t = edc_mcp_transport_base_new(&loop, NULL, NULL, NULL);
+    edc_mcp_transport_set_impl(t, f, fake_send, fake_cancel, fake_close);
+    struct edc_mcp_client *c = edc_mcp_client_new(t, "2025-06-18", on_tools, on_call, &o);
+
+    printf("-- handshake sequence\n");
+    edc_mcp_client_start(c);
+    CHECK(f->nframes == 1 && strstr(f->frames[0], "\"method\":\"initialize\"") != NULL,
+          "start sent initialize: %s", f->nframes ? f->frames[0] : "(none)");
+    /* Inject the initialize reply (id 1). */
+    edc_mcp_transport_inject_reply_for_test(t, reply_with_result(1, "{\"protocolVersion\":\"2025-06-18\"}"));
+    uv_run(&loop, UV_RUN_NOWAIT);
+    CHECK(f->nframes >= 2 && strstr(f->frames[1], "notifications/initialized") != NULL,
+          "after init, sent initialized notification");
+    CHECK(f->nframes >= 3 && strstr(f->frames[2], "\"method\":\"tools/list\"") != NULL,
+          "then sent tools/list");
+    CHECK(edc_mcp_client_state(c) == EDC_MCP_CLIENT_READY, "state READY after initialize");
+
+    printf("-- tools/list with one page\n");
+    /* tools/list id is 2 (initialized has no id). */
+    edc_mcp_transport_inject_reply_for_test(t, reply_with_result(
+        2, "{\"tools\":[{\"name\":\"search\",\"description\":\" find\\nthings \",\"inputSchema\":{\"type\":\"object\"}}]}"));
+    uv_run(&loop, UV_RUN_NOWAIT);
+    CHECK(o.tools_calls == 1 && o.tool_count == 1, "tools_fn fired once with one tool");
+    CHECK(strcmp(o.first_desc, "find things") == 0,
+          "tool description sanitised: '%s'", o.first_desc);
+
+    printf("-- tools/list pagination\n");
+    edc_mcp_client_refresh_tools(c);
+    /* refresh uses id 3 */
+    CHECK(f->nframes >= 4 && strstr(f->frames[3], "tools/list") != NULL, "refresh sent tools/list");
+    edc_mcp_transport_inject_reply_for_test(t, reply_with_result(
+        3, "{\"tools\":[{\"name\":\"a\"}],\"nextCursor\":\"p2\"}"));
+    uv_run(&loop, UV_RUN_NOWAIT);
+    CHECK(f->nframes >= 5 && strstr(f->frames[4], "\"cursor\":\"p2\"") != NULL,
+          "followed nextCursor with cursor param");
+    /* The follow-up page reuses the same pending id (3), not a new one. */
+    edc_mcp_transport_inject_reply_for_test(t, reply_with_result(3, "{\"tools\":[{\"name\":\"b\"}]}"));
+    uv_run(&loop, UV_RUN_NOWAIT);
+    CHECK(o.tools_calls == 2 && o.tool_count == 2, "paged tools accumulated (2 tools, got %d)",
+          o.tool_count);
+
+    printf("-- tools/call\n");
+    edc_mcp_client_call(c, 100, "search", NULL);
+    CHECK(f->nframes >= 6 && strstr(f->frames[5], "tools/call") != NULL, "call sent tools/call: %s",
+          f->nframes >= 6 ? f->frames[5] : "(none)");
+    edc_mcp_transport_inject_reply_for_test(t, reply_with_result(100, "{\"ok\":true,\"content\":[],\"isError\":false}"));
+    for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
+    CHECK(o.result_calls == 1 && o.result_ok == 1, "call_fn got the result (calls=%d ok=%d)",
+          o.result_calls, o.result_ok);
+
+    edc_mcp_client_free(c);
+    edc_mcp_transport_free(t);
+    for (int i = 0; i < 20; i++) uv_run(&loop, UV_RUN_NOWAIT);
+    uv_loop_close(&loop);
+
+    printf("\n=== %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

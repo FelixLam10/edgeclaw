@@ -52,6 +52,11 @@ extern bool edc_mcp_transport_send(struct edc_mcp_transport *t, const char *fram
 /* Cancel an in-flight request by id (best effort). Called on the runner thread. */
 extern void edc_mcp_transport_cancel(struct edc_mcp_transport *t, int64_t id);
 
+/* Replace the reply/notify callbacks and their ctx (used by edc_mcp_client to bind itself to a
+ * transport that was constructed with placeholder callbacks). Called on the runner thread. */
+extern void edc_mcp_transport_set_callbacks(struct edc_mcp_transport *t, edc_mcp_reply_fn reply_fn,
+                                            edc_mcp_notify_fn notify_fn, void *ctx);
+
 /* Close the transport: stop accepting replies, cancel in-flight work, release resources. Called
  * on the runner thread; pending queued replies are dropped (their reply structs freed). */
 extern void edc_mcp_transport_free(struct edc_mcp_transport *t);
