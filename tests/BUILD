@@ -1676,6 +1676,19 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 
+# Dedicated SSE GET client: long-lived event-stream parsing and session-id propagation.
+cc_test(
+    name = "test_https_sse_client",
+    srcs = ["test_https_sse_client.c"],
+    deps = [
+        "//src/common:common",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
 # Registry end-to-end: mcp.json -> toolbox tool registration and tool call via a stdio server.
 cc_test(
     name = "test_mcp_registry",

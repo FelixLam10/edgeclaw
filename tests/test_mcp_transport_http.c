@@ -30,7 +30,65 @@ struct fake_server
     volatile int stop;
     int requests;
     int saw_session_header; /* last request carried Mcp-Session-Id */
+    int get_requests;       /* count of GET (SSE stream) requests */
 };
+
+struct conn_ctx { struct fake_server *s; int fd; };
+
+/* Handle one connection. POST replies with JSON; GET replies with an SSE event-stream that
+ * pushes one list_changed notification and holds the connection open. */
+static void *handle_conn(void *arg)
+{
+    struct conn_ctx *cc = (struct conn_ctx *)arg;
+    struct fake_server *s = cc->s;
+    int fd = cc->fd;
+    free(arg);
+    char req[4096];
+    size_t got = 0;
+    while (got < sizeof(req) - 1)
+    {
+        ssize_t n = recv(fd, req + got, 1, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+        req[got] = '\0';
+        if (got >= 4 && strcmp(req + got - 4, "\r\n\r\n") == 0) break;
+    }
+    if (strncmp(req, "GET ", 4) == 0)
+    {
+        s->get_requests++;
+        const char *head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        send(fd, head, strlen(head), 0);
+        const char *event = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{}}\n\n";
+        send(fd, event, strlen(event), 0);
+        uv_sleep(3000); /* keep the stream open */
+        close(fd);
+        return NULL;
+    }
+    char *cl = strcasestr(req, "Content-Length:");
+    int bodylen = cl ? atoi(cl + 15) : 0;
+    while (bodylen > 0)
+    {
+        char tmp[512];
+        ssize_t n = recv(fd, tmp, (size_t)(bodylen > 512 ? 512 : bodylen), 0);
+        if (n <= 0) break;
+        bodylen -= (int)n;
+    }
+    s->requests++;
+    if (strcasestr(req, "Mcp-Session-Id:"))
+        s->saw_session_header = 1;
+    static const char body[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}";
+    char resp[512];
+    snprintf(resp, sizeof(resp),
+             "HTTP/1.1 200 OK\r\n"
+             "Content-Type: application/json\r\n"
+             "Mcp-Session-Id: sess-42\r\n"
+             "Content-Length: %zu\r\n"
+             "Connection: close\r\n\r\n%s",
+             sizeof(body) - 1, body);
+    send(fd, resp, strlen(resp), 0);
+    close(fd);
+    return NULL;
+}
 
 static void *server_thread(void *arg)
 {
@@ -39,46 +97,11 @@ static void *server_thread(void *arg)
     {
         int fd = accept(s->listen_fd, NULL, NULL);
         if (fd < 0) { if (s->stop) break; continue; }
-        char req[4096];
-        size_t got = 0;
-        while (got < sizeof(req) - 1)
-        {
-            ssize_t n = recv(fd, req + got, 1, 0);
-            if (n <= 0) break;
-            got += (size_t)n;
-            req[got] = '\0';
-            if (got >= 4 && strcmp(req + got - 4, "\r\n\r\n") == 0) break;
-        }
-        /* Read the body (Content-Length). */
-        char *cl = strcasestr(req, "Content-Length:");
-        int bodylen = cl ? atoi(cl + 15) : 0;
-        while (bodylen > 0)
-        {
-            char tmp[512];
-            ssize_t n = recv(fd, tmp, (size_t)(bodylen > 512 ? 512 : bodylen), 0);
-            if (n <= 0) break;
-            bodylen -= (int)n;
-        }
-        s->requests++;
-        if (strcasestr(req, "Mcp-Session-Id:"))
-            s->saw_session_header = 1;
-        static const char body[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}";
-        char resp[512];
-        snprintf(resp, sizeof(resp),
-                 "HTTP/1.1 200 OK\r\n"
-                 "Content-Type: application/json\r\n"
-                 "Mcp-Session-Id: sess-42\r\n"
-                 "Content-Length: %zu\r\n"
-                 "Connection: close\r\n\r\n%s",
-                 sizeof(body) - 1, body);
-        size_t len = strlen(resp), sent = 0;
-        while (sent < len)
-        {
-            ssize_t n = send(fd, resp + sent, len - sent, 0);
-            if (n <= 0) break;
-            sent += (size_t)n;
-        }
-        close(fd);
+        struct conn_ctx *c = calloc(1, sizeof(*c));
+        c->s = s; c->fd = fd;
+        pthread_t tid;
+        pthread_create(&tid, NULL, handle_conn, c);
+        pthread_detach(tid);
     }
     return NULL;
 }
@@ -108,6 +131,8 @@ struct ctx
     uv_thread_t reply_tid;
     int reply_on_runner;
     int result_ok;
+    int notifies;
+    char last_method[128];
     uv_loop_t *loop;
     volatile int runner_stop; /* set by main, polled by runner thread */
 };
@@ -123,7 +148,10 @@ static void on_reply(void *p, struct edc_mcp_reply *reply)
 
 static void on_notify(void *p, const char *method, cJSON *params)
 {
-    (void)p; (void)method; (void)params;
+    (void)params;
+    struct ctx *c = (struct ctx *)p;
+    c->notifies++;
+    snprintf(c->last_method, sizeof(c->last_method), "%s", method ? method : "");
 }
 
 static void runner_thread(void *arg)
@@ -171,6 +199,14 @@ int main(void)
         CHECK(c.reply_on_runner, "reply_fn ran on the runner loop thread");
         CHECK(c.result_ok, "reply carried the parsed result");
         CHECK(srv.requests == 1, "server saw one request");
+        /* The GET SSE stream pushes a list_changed notification; it must arrive via notify_fn
+         * on the runner loop (same bridge as replies). */
+        for (int i = 0; i < 200 && c.notifies == 0; i++)
+            uv_sleep(20);
+        CHECK(srv.get_requests >= 1, "server saw a GET SSE request (got %d)", srv.get_requests);
+        CHECK(c.notifies >= 1, "SSE notification delivered (got %d)", c.notifies);
+        CHECK(strcmp(c.last_method, "notifications/tools/list_changed") == 0,
+              "notification method correct: '%s'", c.last_method);
         edc_mcp_transport_free(t);
     }
 

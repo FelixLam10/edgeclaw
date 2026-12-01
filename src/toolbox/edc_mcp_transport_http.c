@@ -2,6 +2,7 @@
 #include "edc_mcp_jsonrpc.h"
 #include "edc_compat.h"
 #include "edc_https_client.h"
+#include "edc_https_sse_client.h"
 #include "log.h"
 #include "sds.h"
 #include "uv.h"
@@ -20,9 +21,34 @@ struct http_impl
     sds url;
     cJSON *headers;          /* static headers from config (owned) */
     sds session_id;          /* Mcp-Session-Id, remembered from responses */
+    struct edc_https_sse_client *sse; /* GET SSE stream for server-initiated notifications */
     struct edc_mcp_transport *transport; /* back-pointer for enqueue */
     volatile int closing;
 };
+
+/* SSE client callback (on the SSE client's network thread): marshal a JSON-RPC notification
+ * onto the runner loop through the shared bridge. */
+static void on_sse_event(void *ctx, int ev, sds data)
+{
+    struct http_impl *impl = (struct http_impl *)ctx;
+    if (impl->closing)
+        return;
+    if (ev == EDC_SSE_EVENT_EVENT)
+    {
+        cJSON *root = cJSON_Parse(data);
+        if (root && edc_mcp_jsonrpc_is_notification(root))
+        {
+            cJSON *method = cJSON_GetObjectItem(root, "method");
+            cJSON *params = cJSON_GetObjectItem(root, "params");
+            edc_mcp_transport_enqueue_notify(impl->transport,
+                                             cJSON_IsString(method) ? method->valuestring : "",
+                                             cJSON_IsObject(params) ? params : NULL);
+        }
+        if (root) cJSON_Delete(root);
+    }
+    /* CONNECTED / DISCONNECTED are handled by the SSE client's own reconnect logic; nothing to
+     * do here (a dropped stream is not a dropped MCP server -- POST still works). */
+}
 
 /* Per-request state, owned by the https_request priv until CLOSE. */
 struct http_req
@@ -169,6 +195,9 @@ static void on_http_event(struct edc_https_request *req, int ev, void *data)
             {
                 sdsfree(impl->session_id);
                 impl->session_id = sdsnew(hdr->value);
+                /* The SSE stream (if running) will use this id on its next reconnect. */
+                if (impl->sse)
+                    edc_https_sse_client_set_session_id(impl->sse, impl->session_id);
             }
         }
     }
@@ -259,6 +288,8 @@ static void http_close(struct edc_mcp_transport *t)
     if (!impl)
         return;
     impl->closing = 1;
+    if (impl->sse)
+        edc_https_sse_client_free(impl->sse); /* joins its thread */
     if (impl->client)
         edc_https_client_free(impl->client); /* joins its thread, drains in-flight */
     sdsfree(impl->url);
@@ -295,6 +326,11 @@ struct edc_mcp_transport *edc_mcp_transport_http_new(struct uv_loop_s *loop, con
         edc_mcp_transport_base_free(t);
         return NULL;
     }
+    /* Open the GET SSE stream for server-initiated notifications. It reconnects on its own;
+     * a dropped stream does not affect POST-based calls, so it is best-effort. */
+    impl->sse = edc_https_sse_client_new(url, cacert_path, impl->headers, on_sse_event, impl);
+    if (!impl->sse)
+        log_warn("mcp: could not start GET SSE stream for %s (falling back to periodic refresh)", url);
     edc_mcp_transport_set_impl(t, impl, http_send, http_cancel, http_close);
     return t;
 }

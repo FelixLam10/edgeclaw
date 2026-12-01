@@ -37,12 +37,14 @@ trust (`/trust`) exists. A configured stdio command is a command the user explic
 and executes — EdgeClaw bundles and installs no runtime. Code Mode, OAuth, resources/prompts
 and EdgeClaw-as-MCP-server are out of scope for this first pass.
 
-For HTTP servers the independent GET SSE stream is not implemented: server-initiated notifications
-such as `notifications/tools/list_changed` are not pushed to EdgeClaw. A periodic `tools/list`
-refresh (60s) is the fallback, so a server that changes its tool set takes up to a minute to be
-reflected — a server that *requires* GET SSE to operate is not supported. stdio servers do receive
-notifications over their stdout. Both transports reconnect automatically after a disconnect
-(backoff 1s…60s).
+For HTTP servers EdgeClaw opens a long-lived GET `text/event-stream` alongside its POST calls, so
+server-initiated notifications such as `notifications/tools/list_changed` are received and trigger
+an immediate `tools/list` refresh. A periodic `tools/list` refresh (60s) remains as a fallback for
+servers that do not push. The GET stream reconnects with backoff (1s…60s) on its own; a dropped
+stream does not affect POST calls (it only removes push notifications until it reconnects). The
+stream uses a dedicated HTTPS client on its own thread (`edc_https_sse_client`) and shares the
+`Mcp-Session-Id` learned from POST responses. Both transports reconnect automatically after a
+disconnect.
 
 ### Remote devices
 
