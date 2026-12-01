@@ -1631,6 +1631,22 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 
+# Does ONE edc_https_client serve N simultaneous requests? MCP may have tools/list and
+# several tools/call in flight on one server; this queues 32 requests on one client against a
+# multi-connection loopback TLS stub and asserts every one completes with its own priv intact.
+cc_test(
+    name = "test_https_client_concurrency",
+    srcs = ["test_https_client_concurrency.c", "tls_stub.h"],
+    deps = [
+        "//src/common:common",
+        "@libuv",
+        "@mbedtls//:mbedtls",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
 # ── TUI 测试（原 src/tui/test_*.cpp，2026-09-15 归拢到 tests/）──────────
 
 cc_test(

@@ -17,7 +17,6 @@ These are decisions, not backlog items.
 
 | Capability | Why not |
 |---|---|
-| **MCP servers** | Wiring MCP in would break the "single binary, no runtime" story, because `npx`/`uvx`/`docker` servers need a runtime the user must supply. If a user's reason for not trying EdgeClaw is MCP, that is the signal to reopen it — say so in an issue. |
 | **Sub-agents** | Not "missing": EdgeClaw's task graph (fork, dependencies, joins) covers the same ground with a different model. A separate sub-agent concept would be a second answer to a question that already has one. |
 | **Plan mode** | Same: a task tree with explicit states is already the plan, and it is inspectable, unlike a mode. |
 | **Project trust (`/trust`)** | Two-level project resources are **on by default** here. That is a deliberate trade (prompt-injection surface for zero-config convenience), and the "code execution" hole it would gate — packages, MCP server commands — does not exist yet. Revisit if packages land. |
@@ -26,6 +25,17 @@ These are decisions, not backlog items.
 | **Web search / fetch tools** | EdgeClaw has none. Use `exec_shell` with `curl`. |
 
 ## Not shipped yet
+
+### MCP servers (in progress)
+
+MCP client support is being implemented; no release ships it yet. The 2026-10-21 decision to
+defer MCP was reopened: the single-binary promise covers EdgeClaw's own deliverable, not the
+runtime a user chooses for a stdio server they configured themselves. Planned scope is
+**streamable HTTP (including plaintext on loopback) + stdio**, configured only from the
+user-level `~/.edgeclaw/mcp.json`; project-level configuration stays closed until project
+trust (`/trust`) exists. A configured stdio command is a command the user explicitly trusts
+and executes — EdgeClaw bundles and installs no runtime. Code Mode, OAuth, resources/prompts
+and EdgeClaw-as-MCP-server are out of scope for this first pass.
 
 ### Remote devices
 
