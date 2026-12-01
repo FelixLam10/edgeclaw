@@ -433,6 +433,13 @@ struct edc_mcp_registry *edc_mcp_registry_new(uv_loop_t *loop, struct edc_config
     return r;
 }
 
+/* Close callback for a server's embedded retry timer: the last thing that touches s. */
+static void server_timer_closed(uv_handle_t *handle)
+{
+    struct mcp_server *s = (struct mcp_server *)handle->data;
+    free(s);
+}
+
 void edc_mcp_registry_free(struct edc_mcp_registry *r)
 {
     if (!r)
@@ -449,8 +456,6 @@ void edc_mcp_registry_free(struct edc_mcp_registry *r)
     {
         struct mcp_server *next = s->next;
         uv_timer_stop(&s->retry_timer);
-        if (!uv_is_closing((uv_handle_t *)&s->retry_timer))
-            uv_close((uv_handle_t *)&s->retry_timer, NULL); /* NULL cb: no access to s after free */
         unregister_server_tools(s);
         if (s->client)
         {
@@ -459,8 +464,12 @@ void edc_mcp_registry_free(struct edc_mcp_registry *r)
         }
         if (s->transport) edc_mcp_transport_free(s->transport);
         sdsfree(s->label);
-        /* s->cfg points into r->cfg->servers; freed once below, not per server. */
-        free(s);
+        /* The retry timer handle is embedded in s; libuv writes to it in uv__finish_close, so
+         * s may only be freed from the timer's close callback (which touches no field). */
+        if (!uv_is_closing((uv_handle_t *)&s->retry_timer))
+            uv_close((uv_handle_t *)&s->retry_timer, server_timer_closed);
+        else
+            free(s); /* already closing: no callback will come */
         s = next;
     }
     if (r->cfg) edc_mcp_config_free(r->cfg);

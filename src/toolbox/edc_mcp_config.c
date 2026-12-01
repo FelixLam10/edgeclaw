@@ -291,11 +291,15 @@ struct edc_mcp_config *edc_mcp_config_load(const char *edc_home, EdcError **erro
         sdsfree(p);
     }
 
-    cJSON *root = cJSON_Parse(content);
+    /* cJSON_GetErrorPtr() points INTO |content|, so it must never be formatted after the
+     * buffer is freed. Capture the offending byte's offset first, then release the buffer. */
+    const char *err_at = NULL;
+    cJSON *root = cJSON_ParseWithOpts(content, &err_at, 0);
+    size_t err_off = err_at ? (size_t)(err_at - content) : 0;
     sdsfree(content);
     if (!root)
     {
-        edc_error_set(error, EDC_ERR_INVAL, "mcp.json: parse error: %s", cJSON_GetErrorPtr());
+        edc_error_set(error, EDC_ERR_INVAL, "mcp.json: parse error near byte %zu", err_off);
         return NULL;
     }
     cJSON *servers = cJSON_GetObjectItem(root, "mcpServers");

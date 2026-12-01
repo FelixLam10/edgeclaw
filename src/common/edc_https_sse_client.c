@@ -23,6 +23,12 @@
 #include <ws2tcpip.h>
 #endif
 
+#ifdef _WIN32
+#define SSE_CLOSE_FD(fd) closesocket((SOCKET)(fd))
+#else
+#define SSE_CLOSE_FD(fd) close((fd))
+#endif
+
 /* A dedicated HTTPS GET that consumes a long-lived text/event-stream. Runs entirely on its own
  * thread with BLOCKING sockets: a single connection, nothing to multiplex, so the synchronous
  * shape is far simpler than edc_https_client's async state machine. SSE events are parsed here
@@ -154,12 +160,12 @@ static void stream_once(struct edc_https_sse_client *c)
         int sel = select(fd + 1, NULL, &wset, NULL, &tv);
         if (sel <= 0)
         {
-            close(fd); fd = -1; continue;
+            SSE_CLOSE_FD(fd); fd = -1; continue;
         }
         int soerr = 0;
         socklen_t elen = sizeof(soerr);
         getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &elen);
-        if (soerr != 0) { close(fd); fd = -1; continue; }
+        if (soerr != 0) { SSE_CLOSE_FD(fd); fd = -1; continue; }
         break;
     }
     freeaddrinfo(res);
@@ -307,7 +313,7 @@ cleanup:
     mbedtls_ssl_free(&ssl);
     mbedtls_ctr_drbg_free(&drbg);
     mbedtls_entropy_free(&entropy);
-    close(fd);
+    SSE_CLOSE_FD(fd);
 }
 
 static void sse_thread(void *arg)
@@ -374,7 +380,13 @@ void edc_https_sse_client_free(struct edc_https_sse_client *c)
     /* Wake a thread blocked in recv()/ssl_read() so it can observe stopping. */
     uv_mutex_lock(&c->lock);
     if (c->current_fd >= 0)
+    {
+#ifdef _WIN32
+        shutdown((SOCKET)c->current_fd, SD_BOTH);
+#else
         shutdown(c->current_fd, SHUT_RDWR);
+#endif
+    }
     uv_mutex_unlock(&c->lock);
     uv_thread_join(&c->thread);
     uv_mutex_destroy(&c->lock);
