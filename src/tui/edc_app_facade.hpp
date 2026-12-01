@@ -293,8 +293,9 @@ class AppFacade : public IAppFacade
 {
   public:
     // |dispatcher| / |sink| are not owned and must outlive this object (both point
-    // at TUIWindow today). |memo_extract_override| mirrors edc_app_new's tri-state.
-    AppFacade(int sandbox_override, int memo_extract_override, IUiDispatcher *dispatcher, IChannelSink *sink);
+    // at TUIWindow today). The *_override args mirror edc_app_new's tri-state.
+    AppFacade(int sandbox_override, int memo_extract_override, int mcp_override,
+              IUiDispatcher *dispatcher, IChannelSink *sink);
     ~AppFacade() override;
 
     AppFacade(const AppFacade &) = delete;

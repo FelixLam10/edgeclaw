@@ -120,6 +120,8 @@ void edc_usage_print(const char *program, FILE *out)
             "  --memo-extract   enable automatic session-memo extraction for this run\n"
             "                   (off by default; config.json `memo_extract: true` persists it)\n"
             "  --no-memo-extract  force automatic session-memo extraction off for this run\n"
+            "  --mcp            enable MCP servers for this run\n"
+            "  --no-mcp         disable MCP servers for this run (config.json mcp.enabled otherwise)\n"
             "  --help, -h       this text\n"
             "\n"
             "--update-check reports what it found, and names the reason when it found\n"

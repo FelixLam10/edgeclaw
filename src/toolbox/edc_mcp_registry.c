@@ -21,6 +21,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+static struct edc_mcp_registry *g_mcp_registry = NULL; /* process singleton, for /mcp */
+
+void edc_mcp_registry_set_global(struct edc_mcp_registry *r) { g_mcp_registry = r; }
+struct edc_mcp_registry *edc_mcp_registry_global(void) { return g_mcp_registry; }
+
 /* Defined below; used by the tools callback before its definition. */
 static void edc_mcp_backfill_groups(struct edc_scheduler *sched, cJSON *added,
                                     struct edc_mcp_registry *r);

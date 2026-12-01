@@ -56,6 +56,11 @@ OPTIONS
              neither flag writes config.json.  Manual /session memo curation
              and fold-chained curation are unaffected by these flags.
 
+     --mcp, --no-mcp
+             Force MCP servers on or off for this run only.  Otherwise the
+             config.json key "mcp.enabled" (default true) decides.  Neither
+             flag writes config.json.
+
      With no arguments it starts the interactive interface.  On first run,
      when config.json does not exist, it is created with defaults.
 

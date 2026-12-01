@@ -225,7 +225,7 @@ ActiveTaskTodos ActiveTaskTodosOf(const TaskSnapshot *snap)
 
 } // namespace
 
-TUIWindow::TUIWindow(int sandbox_override, int memo_extract_override,
+TUIWindow::TUIWindow(int sandbox_override, int memo_extract_override, int mcp_override,
                      std::shared_ptr<const port::ITerminalInfo> terminal)
     : input_text_(""), terminal_(terminal ? std::move(terminal) : port::TerminalInfo::Shared())
 {
@@ -341,7 +341,8 @@ TUIWindow::TUIWindow(int sandbox_override, int memo_extract_override,
         app_->RequestChatBubblePage(chat_model_->session_id(), cursor, 200);
     });
 
-    app_ = std::make_unique<port::AppFacade>(sandbox_override, memo_extract_override, this, dispatcher_.get());
+    app_ = std::make_unique<port::AppFacade>(sandbox_override, memo_extract_override, mcp_override,
+                                            this, dispatcher_.get());
 
     // AppFacade is not Ready() (after logging the reason) when the app cannot
     // start: unreadable config, undecryptable API key, no terminal for the

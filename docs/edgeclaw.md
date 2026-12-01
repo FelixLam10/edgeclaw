@@ -51,8 +51,9 @@ where the platform allows — and the session-memo extraction override — `--me
 enable the automatic background extraction for this run, `--no-memo-extract` to force it
 off. Automatic session-memo extraction is **off by default**: tasks can record durable
 knowledge themselves with `memory_write`, so the idle-time extractor is opt-in; set
-`"memo_extract": true` in `config.json` to persist it across runs. None of the flags writes
-`config.json`. With no arguments it starts the interface.
+`"memo_extract": true` in `config.json` to persist it across runs. `--mcp` / `--no-mcp` force the
+MCP client on/off for one run (otherwise config.json's `mcp.enabled`, default on). None of the
+flags writes `config.json`. With no arguments it starts the interface.
 
 While the input starts with `/`, a completion list hangs just below it: `↑`/`↓` move
 the selection, `Tab` completes it, `Esc` dismisses it. `Enter` sends what you typed —

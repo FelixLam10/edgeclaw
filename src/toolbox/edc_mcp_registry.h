@@ -30,4 +30,9 @@ extern sds edc_mcp_registry_status(struct edc_mcp_registry *r);
 /* Number of configured / connected servers (for tests and the panel). */
 extern int edc_mcp_registry_server_count(struct edc_mcp_registry *r);
 
+/* Process-singleton registration slot (mirrors g_toolbox_actor): the app sets this when the
+ * registry is built and clears it at teardown; the /mcp command reads it. */
+extern void edc_mcp_registry_set_global(struct edc_mcp_registry *r);
+extern struct edc_mcp_registry *edc_mcp_registry_global(void);
+
 #endif /* __EDC_MCP_REGISTRY_H__ */
