@@ -54,6 +54,10 @@ extern void edc_mcp_client_start(struct edc_mcp_client *c);
 /* Issue a tools/call. |id| is caller-chosen; the result is delivered to call_fn. */
 extern void edc_mcp_client_call(struct edc_mcp_client *c, int64_t id, const char *name, cJSON *arguments);
 
+/* Cancel an in-flight request by id: drop its local pending, ask the transport to cancel it,
+ * and send the server a notifications/cancelled. The late reply (if any) is ignored. */
+extern void edc_mcp_client_cancel(struct edc_mcp_client *c, int64_t id);
+
 /* Re-run tools/list (used on list_changed and periodic refresh). */
 extern void edc_mcp_client_refresh_tools(struct edc_mcp_client *c);
 

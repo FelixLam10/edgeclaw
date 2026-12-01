@@ -161,7 +161,10 @@ static void mcp_tool_abort(struct edc_toolbox_call_ctx *ctx)
     {
         if (p->ctx == ctx)
         {
+            int64_t id = p->id;
             call_remove_free(r, p); /* late reply is ignored in on_call */
+            if (priv->server->client)
+                edc_mcp_client_cancel(priv->server->client, id); /* drop client pending + tell server */
             break;
         }
     }

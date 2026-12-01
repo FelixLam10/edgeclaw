@@ -244,9 +244,13 @@ static void http_send(struct edc_mcp_transport *t, const char *frame)
 
 static void http_cancel(struct edc_mcp_transport *t, int64_t id)
 {
-    (void)t; (void)id;
-    /* Per-request cancel would need a map id->edc_https_request. Not yet tracked; abort is
-     * handled at the client layer by ignoring late replies and cancelling the whole task. */
+    /* MCP-level cancellation: send notifications/cancelled so the server can stop the work.
+     * We do NOT tear down the HTTP connection: each tools/call is a separate short-lived POST,
+     * and the local callback is already suppressed by edc_mcp_client_cancel. Closing the shared
+     * client here would break other concurrent calls. */
+    sds frame = edc_mcp_jsonrpc_cancelled(id);
+    http_send(t, frame);
+    sdsfree(frame);
 }
 
 static void http_close(struct edc_mcp_transport *t)

@@ -30,7 +30,13 @@ static void fake_send(struct edc_mcp_transport *t, const char *frame)
     struct fake *f = (struct fake *)edc_mcp_transport_impl(t);
     if (f->nframes < 16) f->frames[f->nframes++] = sdsnew(frame);
 }
-static void fake_cancel(struct edc_mcp_transport *t, int64_t id) { (void)t; (void)id; }
+static void fake_cancel(struct edc_mcp_transport *t, int64_t id)
+{
+    struct fake *f = (struct fake *)edc_mcp_transport_impl(t);
+    /* Mimic a real transport: cancellation emits a notifications/cancelled frame. */
+    if (f->nframes < 16)
+        f->frames[f->nframes++] = edc_mcp_jsonrpc_cancelled(id);
+}
 static void fake_close(struct edc_mcp_transport *t)
 {
     struct fake *f = (struct fake *)edc_mcp_transport_impl(t);
@@ -133,6 +139,18 @@ int main(void)
     for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
     CHECK(o.result_calls == 1 && o.result_ok == 1, "call_fn got the result (calls=%d ok=%d)",
           o.result_calls, o.result_ok);
+
+    printf("-- cancel drops the local callback\n");
+    edc_mcp_client_call(c, 200, "search", NULL);
+    CHECK(f->nframes >= 7 && strstr(f->frames[6], "tools/call") != NULL, "second call sent");
+    edc_mcp_client_cancel(c, 200);
+    /* The cancel forwards a notifications/cancelled to the transport. */
+    CHECK(f->nframes >= 8 && strstr(f->frames[7], "notifications/cancelled") != NULL,
+          "cancel forwarded notifications/cancelled");
+    /* A late reply must be ignored: result_calls stays 1. */
+    edc_mcp_transport_inject_reply_for_test(t, reply_with_result(200, "{\"ok\":true}"));
+    for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
+    CHECK(o.result_calls == 1, "late reply after cancel ignored (calls=%d)", o.result_calls);
 
     edc_mcp_client_free(c);
     edc_mcp_transport_free(t);

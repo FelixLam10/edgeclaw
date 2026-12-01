@@ -272,6 +272,19 @@ void edc_mcp_client_call(struct edc_mcp_client *c, int64_t id, const char *name,
     sdsfree(frame);
 }
 
+void edc_mcp_client_cancel(struct edc_mcp_client *c, int64_t id)
+{
+    if (!c)
+        return;
+    struct pending *p = pending_find(c, id);
+    if (!p)
+        return;
+    pending_remove_free(c, p); /* late reply is now ignored by on_reply */
+    /* Ask the transport to stop the in-flight work (stdio kills the process, HTTP sends a
+     * cancellation). Best effort: the local callback is already suppressed. */
+    edc_mcp_transport_cancel(c->transport, id);
+}
+
 void edc_mcp_client_refresh_tools(struct edc_mcp_client *c)
 {
     if (!c || c->state != EDC_MCP_CLIENT_READY)
