@@ -8,6 +8,8 @@ cc_library(
     srcs = [
         "edc_mcp_config.c",
         "edc_mcp_jsonrpc.c",
+        "edc_mcp_transport.c",
+        "edc_mcp_transport_http.c",
         "edc_output_buf.c",
         "edc_param_types.c",
         "edc_toolbox.c",
@@ -26,6 +28,8 @@ cc_library(
     hdrs = [
         "edc_mcp_config.h",
         "edc_mcp_jsonrpc.h",
+        "edc_mcp_transport.h",
+        "edc_mcp_transport_internal.h",
         "edc_output_buf.h",
         "edc_param_types.h",
         "edc_toolbox.h",

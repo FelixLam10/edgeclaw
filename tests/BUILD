@@ -1661,6 +1661,21 @@ cc_test(
     linkopts = LINK_OPTS,
 )
 
+# HTTP transport: replies marshalled back onto the runner loop via uv_async.
+cc_test(
+    name = "test_mcp_transport_http",
+    srcs = ["test_mcp_transport_http.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
 # User-level mcp.json parsing: HTTP/stdio entries, $VAR expansion, validation.
 cc_test(
     name = "test_mcp_config",
