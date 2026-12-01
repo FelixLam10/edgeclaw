@@ -64,6 +64,21 @@ OPTIONS
      With no arguments it starts the interactive interface.  On first run,
      when config.json does not exist, it is created with defaults.
 
+MCP SERVERS
+     EdgeClaw can use tools from Model Context Protocol servers.  Servers are
+     configured only in the user-level file ~/.edgeclaw/mcp.json (mode 0600);
+     a project directory never supplies MCP servers.  A server with a "url" uses
+     Streamable HTTP; one with a "command" uses stdio, with relative paths
+     resolved against the session working directory.  "$VAR" and "${VAR}" in
+     any string expand from the process environment (an unset variable fails
+     that server).  Tools appear as mcp__<server>__<tool> and are deferred by
+     default (no schema in the tools field unless "exposure": "direct").
+     A stdio command's executable and script must be on sandbox-allowed paths
+     (use /sandbox add-ro / add-rw).  HTTP servers get a long-lived GET SSE
+     stream for tool-change notifications, with a 60s tools/list poll as
+     fallback.  Use /mcp to inspect and control connections.  Full reference:
+     docs/mcp.zh.md.
+
 GETTING STARTED
            $ edgeclaw
            EdgeClaw TUI ready.
@@ -472,6 +487,11 @@ COMMAND REFERENCE
                                    cached system prompt (a skill or AGENTS.md
                                    edited on disk takes effect; config.json
                                    still needs a restart).
+     /mcp                          List configured MCP servers and state.
+     /mcp reconnect <name>         Reconnect one server (rebuild transport and
+                                   re-register its tools).
+     /mcp disable <name>           Stop one server for this run (does not edit
+     /mcp enable <name>            mcp.json).
      /connect                      Guided setup (provider, API key, model).  Below
                                    the provider list, pinned so it never scrolls
                                    out of view, a Custom endpoint row covers an
@@ -683,7 +703,8 @@ WORKFLOW EXAMPLES
 
 FILES
      ~/.edgeclaw/                        EdgeClaw home directory.
-     ~/.edgeclaw/config.json             Configuration (API key, model).
+     ~/.edgeclaw/config.json             Configuration (API key, model, MCP switch).
+     ~/.edgeclaw/mcp.json                MCP servers (user-level only, mode 0600).
      ~/.edgeclaw/workspace/              Workspace root.
      ~/.edgeclaw/workspace/<sid>/        Per-session directory.
      ~/.edgeclaw/workspace/<sid>/history.jsonl  Session history.
