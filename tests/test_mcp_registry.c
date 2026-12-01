@@ -33,14 +33,19 @@ static const char *kServer =
     "    if m=='initialize':\n"
     "        res={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'fake','version':'1'}}\n"
     "    elif m=='tools/list':\n"
+    "        long_name='x'*70\n"
     "        res={'tools':[{'name':'hello','description':'say hello',"
-    "'inputSchema':{'type':'object','properties':{'who':{'type':'string'}},'required':['who']}}]}\n"
+    "'inputSchema':{'type':'object','properties':{'who':{'type':'string'}},'required':['who']}},"
+    "{'name':long_name,'description':'long','inputSchema':{'type':'object','properties':{}}}]}\n"
     "    elif m=='tools/call':\n"
     "        who=(req.get('params',{}).get('arguments') or {}).get('who')\n"
     "        if who=='crash':\n"
     "            sys.exit(1)\n"
     "        if who=='error':\n"
     "            res={'content':[{'type':'text','text':'boom'}],'isError':True}\n"
+    "        elif who=='delay':\n"
+    "            import time; time.sleep(0.4)\n"
+    "            res={'content':[{'type':'text','text':'late'}],'isError':False}\n"
     "        else:\n"
     "            res={'content':[{'type':'text','text':'hello-world'}],'isError':False}\n"
     "    else:\n"
@@ -111,6 +116,18 @@ int main(void)
         }
         struct edc_tool *tool = edc_toolbox_find(tb, "mcp__fake__hello");
         CHECK(tool != NULL, "mcp__fake__hello registered in toolbox");
+        /* A >64-char tool name gets a truncated hash-suffixed name. Inspect the toolbox's
+         * schema array (public field) for a name that is shorter than the raw 70-char suffix. */
+        int long_found = 0;
+        for (int si = 0; si < cJSON_GetArraySize(tb->schemas); si++)
+        {
+            cJSON *fn = cJSON_GetObjectItem(cJSON_GetArrayItem(tb->schemas, si), "function");
+            cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+            if (nm && cJSON_IsString(nm) && strncmp(nm->valuestring, "mcp__fake__", 11) == 0 &&
+                strlen(nm->valuestring) < 70)
+                long_found++;
+        }
+        CHECK(long_found >= 2, "long tool registered with a hashed short name (found %d mcp tools)", long_found);
         if (tool)
         {
             CHECK(tool->exposure == EDC_TOOL_EXPOSURE_DEFERRED, "deferred exposure by default");
@@ -145,6 +162,21 @@ int main(void)
             CHECK(seen_call && got_error == 1 && got_text == NULL, "isError:true surfaced as EdcError");
             free(ctx);
             if (got_text) sdsfree(got_text); got_text = NULL;
+
+            /* Task cancellation: abort an in-flight call; its late reply must be ignored. */
+            seen_call = false; got_error = 0;
+            ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "who", "delay");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", args, tool_done);
+            cJSON_Delete(args);
+            CHECK(ctx->tool && ctx->tool->abort != NULL, "MCP tool has an abort hook");
+            if (ctx->tool && ctx->tool->abort)
+                ctx->tool->abort(ctx);
+            uv_sleep(600); /* let the server's delayed reply arrive */
+            for (int i = 0; i < 50; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
+            CHECK(!seen_call, "aborted call's late reply ignored");
+            free(ctx);
 
             /* Crash the server: who=crash makes it exit. The transport reports a disconnect,
              * the registry drops its tools and reconnects after backoff, and the tool reappears. */
