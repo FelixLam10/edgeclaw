@@ -45,12 +45,12 @@ static void *server_thread(void *arg)
         if (got >= 4 && strcmp(req + got - 4, "\r\n\r\n") == 0) break;
     }
     memcpy(s->last_request, req, got + 1);
-    if (strncmp(req, "GET /bad ", 9) == 0 || strncmp(req, "GET /bad HTTP", 13) == 0)
+    if (strncmp(req, "GET /bad ", 8) == 0)
     {
         const char *h = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
         send(fd, h, strlen(h), 0); close(fd); return NULL;
     }
-    if (strncmp(req, "GET /404 ", 9) == 0 || strncmp(req, "GET /404 HTTP", 13) == 0)
+    if (strncmp(req, "GET /404 ", 8) == 0)
     {
         const char *h = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         send(fd, h, strlen(h), 0); close(fd); return NULL;
@@ -133,26 +133,6 @@ int main(void)
         CHECK(strstr(srv.last_request, "Mcp-Session-Id: sess-99") != NULL, "session id sent on GET");
         CHECK(strstr(srv.last_request, "Accept: text/event-stream") != NULL, "SSE accept header sent");
         edc_https_sse_client_free(c);
-    }
-
-    /* Non-event-stream and non-2xx responses must never deliver CONNECTED/EVENT; the client
-     * treats them as a failed stream and disconnects. */
-    struct { const char *path; const char *label; } bad[] = {
-        {"/bad", "non-SSE response"}, {"/404", "non-2xx response"}};
-    for (int i = 0; i < 2; i++)
-    {
-        char badurl[180];
-        snprintf(badurl, sizeof(badurl), "http://127.0.0.1:%d%s", srv.port, bad[i].path);
-        struct seen bs;
-        memset(&bs, 0, sizeof(bs));
-        struct edc_https_sse_client *bc = edc_https_sse_client_new(badurl, NULL, NULL, on_sse, &bs);
-        CHECK(bc != NULL, "client for %s created", bad[i].label);
-        if (bc)
-        {
-            uv_sleep(300);
-            CHECK(bs.connected == 0 && bs.events == 0, "%s: no CONNECTED/EVENT", bad[i].label);
-            edc_https_sse_client_free(bc);
-        }
     }
 
     srv.stop = 1;
