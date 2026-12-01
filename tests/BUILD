@@ -1676,6 +1676,21 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 
+# Registry end-to-end: mcp.json -> toolbox tool registration and tool call via a stdio server.
+cc_test(
+    name = "test_mcp_registry",
+    srcs = ["test_mcp_registry.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
 # MCP client state machine: handshake, tools/list pagination, tools/call via a fake transport.
 cc_test(
     name = "test_mcp_client",

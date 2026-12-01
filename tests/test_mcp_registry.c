@@ -1,0 +1,134 @@
+/* test_mcp_registry: end-to-end wiring of a user-level mcp.json -> registry -> toolbox.
+ * A python stdio MCP server advertises one tool; the test asserts the tool lands in the toolbox
+ * with the mcp__ prefix and that calling it through edc_toolbox_exec returns the server result. */
+
+#include "edc_mcp_registry.h"
+#include "edc_toolbox.h"
+#include "edc_tools.h"
+#include "edc_config.h"
+#include "edc_init_env.h"
+#include "edc_error.h"
+#include "edc_path.h"
+#include "uv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { fprintf(stderr, "    FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); g_fail++; } \
+    else { printf("    ok: "); printf(__VA_ARGS__); printf("\n"); g_pass++; } \
+} while (0)
+
+static const char *kServer =
+    "import sys,json\n"
+    "for line in sys.stdin:\n"
+    "    line=line.strip()\n"
+    "    if not line: continue\n"
+    "    req=json.loads(line)\n"
+    "    m=req.get('method','')\n"
+    "    i=req.get('id')\n"
+    "    if m=='initialize':\n"
+    "        res={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'fake','version':'1'}}\n"
+    "    elif m=='tools/list':\n"
+    "        res={'tools':[{'name':'hello','description':'say hello',"
+    "'inputSchema':{'type':'object','properties':{'who':{'type':'string'}},'required':['who']}}]}\n"
+    "    elif m=='tools/call':\n"
+    "        res={'content':[{'type':'text','text':'hello-world'}],'isError':False}\n"
+    "    else:\n"
+    "        continue\n"
+    "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':i,'result':res})+'\\n'); sys.stdout.flush()\n";
+
+static bool seen_call = false;
+static sds got_text = NULL;
+static void tool_done(struct edc_toolbox_call_ctx *ctx, sds text, EdcError *err)
+{
+    (void)ctx;
+    seen_call = true;
+    if (text) got_text = sdsdup(text);
+    if (err) fprintf(stderr, "    (tool error: %s)\n", err->message);
+}
+
+int main(void)
+{
+    setbuf(stdout, NULL);
+    printf("test_mcp_registry\n");
+    setenv("EDGECLAW_MASTER_KEY", "0123456789abcdef0123456789abcdef", 1);
+
+    const char *tmp = getenv("TEST_TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char home[512];
+    snprintf(home, sizeof(home), "%s/ec-mcpreg-XXXXXX", tmp);
+    if (!mkdtemp(home)) { perror("mkdtemp"); return 1; }
+    /* registry reads <home>/.edgeclaw/mcp.json; point HOME at our temp dir. */
+    char edcdir[600];
+    snprintf(edcdir, sizeof(edcdir), "%s/.edgeclaw", home);
+    mkdir(edcdir, 0700);
+    char script[600], cfgpath[700];
+    snprintf(script, sizeof(script), "%s/server.py", home);
+    FILE *f = fopen(script, "w"); fputs(kServer, f); fclose(f);
+    snprintf(cfgpath, sizeof(cfgpath), "%s/mcp.json", edcdir);
+    f = fopen(cfgpath, "w");
+    fprintf(f, "{\"mcpServers\":{\"fake\":{\"command\":\"python3\",\"args\":[\"%s\"]}}}", script);
+    fclose(f);
+    /* Generate a valid config.json via the normal init path. */
+    if (!edc_init_env(edcdir, true))
+    {
+        fprintf(stderr, "edc_init_env failed\n");
+        return 1;
+    }
+    setenv("HOME", home, 1);
+
+    struct edc_config *conf = edc_config_load(edcdir);
+    CHECK(conf != NULL, "config loaded");
+    conf->enable_sandbox = false; /* test env: no kernel sandbox helper for the fake server */
+    if (!conf) return 1;
+
+    uv_loop_t loop;
+    uv_loop_init(&loop);
+    struct edc_toolbox *tb = edc_toolbox_new(conf, NULL, NULL);
+    struct edc_mcp_registry *r = edc_mcp_registry_new(&loop, conf, tb, NULL, NULL);
+    CHECK(r != NULL && edc_mcp_registry_server_count(r) == 1, "one server configured");
+    if (r)
+    {
+        /* Wait for the async handshake + tool registration on the loop. */
+        for (int i = 0; i < 300 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+        {
+            uv_run(&loop, UV_RUN_NOWAIT);
+            uv_sleep(10);
+        }
+        struct edc_tool *tool = edc_toolbox_find(tb, "mcp__fake__hello");
+        CHECK(tool != NULL, "mcp__fake__hello registered in toolbox");
+        if (tool)
+        {
+            CHECK(tool->exposure == EDC_TOOL_EXPOSURE_DEFERRED, "deferred exposure by default");
+            struct edc_toolbox_call_ctx *ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            cJSON *args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "who", "world");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", args, tool_done);
+            cJSON_Delete(args);
+            for (int i = 0; i < 300 && !seen_call; i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(seen_call && got_text && strcmp(got_text, "hello-world") == 0,
+                  "tool call returned server result: '%s'", got_text ? got_text : "(null)");
+            free(ctx);
+            if (got_text) sdsfree(got_text);
+        }
+        edc_mcp_registry_free(r);
+    }
+    edc_toolbox_free(tb);
+    for (int i = 0; i < 30; i++) uv_run(&loop, UV_RUN_NOWAIT);
+    uv_loop_close(&loop);
+    edc_config_free(conf);
+
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", home);
+    system(cmd);
+    printf("\n=== %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

@@ -1,0 +1,33 @@
+#ifndef __EDC_MCP_REGISTRY_H__
+#define __EDC_MCP_REGISTRY_H__
+
+#include "sds.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+struct edc_toolbox;
+struct edc_config;
+struct edc_scheduler;
+struct uv_loop_s;
+struct edc_mcp_registry;
+
+/* Create the registry and start all enabled servers from <edc_home>/mcp.json. Runs on the
+ * runner thread. |loop| is the runner loop; |sched| is used for foreach_task tool-set backfill;
+ * |cacert| is the CA bundle path for HTTPS servers (may be NULL). A missing/invalid mcp.json
+ * yields an empty, healthy registry (the error is logged, never fatal). */
+extern struct edc_mcp_registry *edc_mcp_registry_new(struct uv_loop_s *loop, struct edc_config *conf,
+                                                     struct edc_toolbox *tb, struct edc_scheduler *sched,
+                                                     const char *cacert);
+extern void edc_mcp_registry_free(struct edc_mcp_registry *r);
+
+/* Manual controls from /mcp. All on the runner thread. */
+extern void edc_mcp_registry_reconnect(struct edc_mcp_registry *r, const char *name);
+extern void edc_mcp_registry_set_enabled(struct edc_mcp_registry *r, const char *name, bool enabled);
+
+/* A compact status listing for the /mcp panel (owned sds, one line per server). */
+extern sds edc_mcp_registry_status(struct edc_mcp_registry *r);
+
+/* Number of configured / connected servers (for tests and the panel). */
+extern int edc_mcp_registry_server_count(struct edc_mcp_registry *r);
+
+#endif /* __EDC_MCP_REGISTRY_H__ */

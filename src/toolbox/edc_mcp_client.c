@@ -140,8 +140,7 @@ static void on_reply(void *ctx, struct edc_mcp_reply *reply)
 {
     struct edc_mcp_client *c = (struct edc_mcp_client *)ctx;
     struct pending *p = pending_find(c, reply->id);
-    if (!p)
-        return; /* late/cancelled reply: ignore */
+    if (!p) return; /* late/cancelled reply: ignore */
     if (reply->error)
     {
         fail_pending(c, p, reply->error);

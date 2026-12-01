@@ -33,6 +33,7 @@ struct stdio_impl
     sds write_buf;          /* pending stdin write (serialised) */
     uv_write_t write_req;
     bool writing;
+    bool write_pending;     /* a frame was queued while a write was in flight */
     bool exited;
     bool closing;
     int pending_closes;     /* handles still owing a close callback before im can be freed */
@@ -205,6 +206,14 @@ static void on_write(uv_write_t *req, int status)
     if (status < 0)
         log_warn("mcp stdio: write failed: %s", uv_strerror(status));
     im->writing = false;
+    if (im->write_pending && !im->closing && !im->exited)
+    {
+        im->write_pending = false;
+        im->writing = true;
+        uv_buf_t wb = uv_buf_init(im->write_buf, (unsigned int)sdslen(im->write_buf));
+        im->write_req.data = im;
+        uv_write(&im->write_req, (uv_stream_t *)&im->stdin_pipe, &wb, 1, on_write);
+    }
 }
 
 static void stdio_send(struct edc_mcp_transport *t, const char *frame)
@@ -226,7 +235,10 @@ static void stdio_send(struct edc_mcp_transport *t, const char *frame)
     }
     if (root) cJSON_Delete(root);
     if (im->writing)
-        return; /* flushed by on_write */
+    {
+        im->write_pending = true; /* on_write will flush the newer write_buf */
+        return;
+    }
     im->writing = true;
     uv_buf_t wb = uv_buf_init(im->write_buf, (unsigned int)sdslen(im->write_buf));
     im->write_req.data = im;

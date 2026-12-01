@@ -165,7 +165,10 @@ cJSON *edc_tool_to_schema(const struct edc_tool *tool)
     cJSON *function = cJSON_CreateObject();
     cJSON_AddStringToObject(function, "name", tool->name);
     cJSON_AddStringToObject(function, "description", tool->desc);
-    cJSON_AddItemToObject(function, "parameters", edc_tool_params_to_json(tool->params));
+    /* MCP tools carry their full JSON Schema verbatim; built-ins use the narrow param list. */
+    cJSON_AddItemToObject(function, "parameters",
+                          tool->raw_schema ? cJSON_Duplicate(tool->raw_schema, 1)
+                                           : edc_tool_params_to_json(tool->params));
 
     cJSON *schema = cJSON_CreateObject();
     cJSON_AddStringToObject(schema, "type", "function");
@@ -176,12 +179,73 @@ cJSON *edc_tool_to_schema(const struct edc_tool *tool)
 
 void edc_toolbox_register(struct edc_toolbox *tb, struct edc_tool *tool)
 {
+    /* Dynamic sources (MCP) may re-register a tool after tools/list refresh. HASH_ADD_STR on a
+     * duplicate name corrupts the hash, so replace the old entry first. */
+    struct edc_tool *old = NULL;
+    HASH_FIND_STR(tb->tools, tool->name, old);
+    if (old)
+        HASH_DEL(tb->tools, old);
     HASH_ADD_STR(tb->tools, name, tool);
-    cJSON_AddItemToArray(tb->schemas, edc_tool_to_schema(tool));
-    /* The memory_* tools are also collected separately: the curation task gets this
-     * subset (and only this) instead of the full set. */
+
+    /* Refresh the request-shaped schema arrays: drop any stale entry with the same name, then
+     * append the fresh one. */
+    if (tb->schemas)
+    {
+        for (int i = cJSON_GetArraySize(tb->schemas) - 1; i >= 0; i--)
+        {
+            cJSON *entry = cJSON_GetArrayItem(tb->schemas, i);
+            cJSON *fn = cJSON_GetObjectItem(entry, "function");
+            cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+            if (nm && cJSON_IsString(nm) && strcmp(nm->valuestring, tool->name) == 0)
+                cJSON_DeleteItemFromArray(tb->schemas, i);
+        }
+        cJSON_AddItemToArray(tb->schemas, edc_tool_to_schema(tool));
+    }
     if (tb->memory_schemas && strncmp(tool->name, "memory_", 7) == 0)
         cJSON_AddItemToArray(tb->memory_schemas, edc_tool_to_schema(tool));
+    if (old)
+        edc_tool_free(old);
+}
+
+struct edc_tool *edc_toolbox_find(struct edc_toolbox *tb, const char *name)
+{
+    struct edc_tool *tool = NULL;
+    if (tb && name)
+        HASH_FIND_STR(tb->tools, name, tool);
+    return tool;
+}
+
+bool edc_toolbox_unregister(struct edc_toolbox *tb, const char *name)
+{
+    if (!tb || !name)
+        return false;
+    struct edc_tool *old = NULL;
+    HASH_FIND_STR(tb->tools, name, old);
+    if (!old)
+        return false;
+    HASH_DEL(tb->tools, old);
+    if (tb->schemas)
+    {
+        for (int i = cJSON_GetArraySize(tb->schemas) - 1; i >= 0; i--)
+        {
+            cJSON *fn = cJSON_GetObjectItem(cJSON_GetArrayItem(tb->schemas, i), "function");
+            cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+            if (nm && cJSON_IsString(nm) && strcmp(nm->valuestring, name) == 0)
+                cJSON_DeleteItemFromArray(tb->schemas, i);
+        }
+    }
+    if (tb->memory_schemas)
+    {
+        for (int i = cJSON_GetArraySize(tb->memory_schemas) - 1; i >= 0; i--)
+        {
+            cJSON *fn = cJSON_GetObjectItem(cJSON_GetArrayItem(tb->memory_schemas, i), "function");
+            cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+            if (nm && cJSON_IsString(nm) && strcmp(nm->valuestring, name) == 0)
+                cJSON_DeleteItemFromArray(tb->memory_schemas, i);
+        }
+    }
+    edc_tool_free(old);
+    return true;
 }
 
 void edc_toolbox_register_defaults(struct edc_toolbox *tb)
