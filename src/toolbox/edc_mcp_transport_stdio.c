@@ -373,23 +373,24 @@ struct edc_mcp_transport *edc_mcp_transport_stdio_new(struct uv_loop_s *loop, co
      * the real command, keeping the pid, so process-group kill still works. */
     sds helper_file = NULL;
     char **helper_args = NULL;
+    sds helper_cmdline = NULL; /* kept alive until after uv_spawn copies argv */
     struct edc_config *conf = (struct edc_config *)conf_ptr;
     if (conf && caps->kernel_sandbox && conf->enable_sandbox)
     {
-        sds cmdline = sdsnew(command);
+        helper_cmdline = sdsnew(command);
         for (int i = 1; i < argc; i++)
-            cmdline = sdscatprintf(cmdline, " %s", argv[i]);
-        if (edc_sandbox_helper_prepare(conf, cmdline, &helper_file, &helper_args))
+            helper_cmdline = sdscatprintf(helper_cmdline, " %s", argv[i]);
+        if (edc_sandbox_helper_prepare(conf, helper_cmdline, &helper_file, &helper_args))
         {
             opts.file = helper_file;
             opts.args = helper_args;
         }
-        sdsfree(cmdline);
     }
 
     int rc = uv_spawn((uv_loop_t *)loop, &im->proc, &opts);
     /* uv_spawn copied argv/env; release our temporaries. Every merged env string is ours. */
     if (helper_file) { sdsfree(helper_file); free(helper_args); }
+    if (helper_cmdline) sdsfree(helper_cmdline);
     for (int i = 0; merged[i]; i++) free(merged[i]);
     free(merged);
     if (rc != 0)

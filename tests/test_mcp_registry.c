@@ -83,7 +83,10 @@ int main(void)
 
     struct edc_config *conf = edc_config_load(edcdir);
     CHECK(conf != NULL, "config loaded");
-    conf->enable_sandbox = false; /* test env: no kernel sandbox helper for the fake server */
+    /* Keep the sandbox ON so this also covers the embedded-helper spawn path: add the temp home
+     * (which holds the python script) to the rw list. A prior bug freed the helper's cmdline
+     * before uv_spawn copied argv; this case is the regression guard for that. */
+    edc_config_add_sandbox_rw(conf, home);
     if (!conf) return 1;
 
     uv_loop_t loop;
