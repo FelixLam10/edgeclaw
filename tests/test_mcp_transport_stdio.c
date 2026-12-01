@@ -1,0 +1,118 @@
+/* test_mcp_transport_stdio: spawn a NDJSON MCP server, exchange JSON-RPC over stdin/stdout,
+ * and assert replies reach reply_fn on the runner loop thread. The fake server writes its reply
+ * in two chunks (no newline until the end), exercising partial-line accumulation. */
+
+#include "edc_mcp_transport.h"
+#include "edc_mcp_jsonrpc.h"
+#include "sds.h"
+#include "uv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { fprintf(stderr, "    FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); g_fail++; } \
+    else { printf("    ok: "); printf(__VA_ARGS__); printf("\n"); g_pass++; } \
+} while (0)
+
+static const char *kServerScript =
+    "import sys,time,json\n"
+    "for line in sys.stdin:\n"
+    "    line=line.strip()\n"
+    "    if not line: continue\n"
+    "    req=json.loads(line)\n"
+    "    i=req.get('id',0)\n"
+    "    out=json.dumps({'jsonrpc':'2.0','id':i,'result':{'ok':True}})\n"
+    "    half=len(out)//2\n"
+    "    sys.stdout.write(out[:half]); sys.stdout.flush()\n"
+    "    time.sleep(0.05)\n"
+    "    sys.stdout.write(out[half:]+'\\n'); sys.stdout.flush()\n";
+
+struct ctx
+{
+    int replies;
+    uv_thread_t runner_tid;
+    int reply_on_runner;
+    int result_ok;
+    uv_loop_t *loop;
+    volatile int runner_stop;
+};
+
+static void on_reply(void *p, struct edc_mcp_reply *reply)
+{
+    struct ctx *c = p;
+    c->replies++;
+    uv_thread_t self = uv_thread_self();
+    c->reply_on_runner = uv_thread_equal(&self, &c->runner_tid);
+    c->result_ok = reply->result && cJSON_IsTrue(cJSON_GetObjectItem(reply->result, "ok"));
+}
+
+static void on_notify(void *p, const char *method, cJSON *params)
+{
+    (void)p; (void)method; (void)params;
+}
+
+static void runner_thread(void *arg)
+{
+    struct ctx *c = (struct ctx *)arg;
+    while (!c->runner_stop)
+    {
+        uv_run(c->loop, UV_RUN_NOWAIT);
+        uv_sleep(2);
+    }
+}
+
+int main(void)
+{
+    setbuf(stdout, NULL);
+    printf("test_mcp_transport_stdio\n");
+
+    /* Write the fake server script to a temp file. */
+    const char *tmp = getenv("TEST_TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char script[512], cmd[700];
+    snprintf(script, sizeof(script), "%s/ec-mcp-stdio-server-XXXXXX.py", tmp);
+    FILE *sf = fopen(script, "w");
+    if (!sf) { perror("fopen"); return 1; }
+    fputs(kServerScript, sf);
+    fclose(sf);
+
+    uv_loop_t loop;
+    uv_loop_init(&loop);
+    struct ctx c;
+    memset(&c, 0, sizeof(c));
+    c.loop = &loop;
+    uv_thread_create(&c.runner_tid, runner_thread, &c);
+
+    cJSON *args = cJSON_CreateArray();
+    cJSON_AddItemToArray(args, cJSON_CreateString(script));
+    struct edc_mcp_transport *t =
+        edc_mcp_transport_stdio_new(&loop, "python3", args, NULL, NULL, 5000, NULL, on_reply, on_notify, &c);
+    cJSON_Delete(args);
+    CHECK(t != NULL, "stdio transport created");
+    if (t)
+    {
+        sds frame = edc_mcp_jsonrpc_request(7, "tools/call", NULL);
+        CHECK(edc_mcp_transport_send(t, frame), "frame sent to stdin");
+        sdsfree(frame);
+        for (int i = 0; i < 200 && c.replies == 0; i++)
+            uv_sleep(10);
+        CHECK(c.replies == 1, "one reply delivered (got %d)", c.replies);
+        CHECK(c.reply_on_runner, "reply_fn ran on the runner loop thread");
+        CHECK(c.result_ok, "reply carried the parsed result across the split write");
+        edc_mcp_transport_free(t);
+    }
+
+    for (int i = 0; i < 50; i++) uv_run(&loop, UV_RUN_NOWAIT);
+    c.runner_stop = 1;
+    uv_thread_join(&c.runner_tid);
+    uv_loop_close(&loop);
+
+    snprintf(cmd, sizeof(cmd), "rm -f '%s'", script);
+    system(cmd);
+    printf("\n=== %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

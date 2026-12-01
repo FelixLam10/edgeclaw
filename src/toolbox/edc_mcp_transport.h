@@ -35,8 +35,12 @@ extern struct edc_mcp_transport *edc_mcp_transport_http_new(struct uv_loop_s *lo
                                                             const char *url, cJSON *headers, int timeout_ms,
                                                             edc_mcp_reply_fn reply_fn, edc_mcp_notify_fn notify_fn,
                                                             void *ctx);
+/* |cwd| is the session working dir the server inherits (stdio tools resolve relative paths
+ * there). |conf| may be NULL in tests; when non-NULL and sandbox is enabled, the server is
+ * spawned through the embedded sandbox helper, like exec_shell. */
 extern struct edc_mcp_transport *edc_mcp_transport_stdio_new(struct uv_loop_s *loop, const char *command,
-                                                             cJSON *args, cJSON *env, int timeout_ms,
+                                                             cJSON *args, cJSON *env, const char *cwd,
+                                                             int timeout_ms, void *conf,
                                                              edc_mcp_reply_fn reply_fn, edc_mcp_notify_fn notify_fn,
                                                              void *ctx);
 

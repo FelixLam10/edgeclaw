@@ -10,6 +10,7 @@ cc_library(
         "edc_mcp_jsonrpc.c",
         "edc_mcp_transport.c",
         "edc_mcp_transport_http.c",
+        "edc_mcp_transport_stdio.c",
         "edc_output_buf.c",
         "edc_param_types.c",
         "edc_toolbox.c",

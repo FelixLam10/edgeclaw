@@ -1676,6 +1676,21 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 
+# stdio transport: NDJSON exchange with a spawned server, replies on the runner loop.
+cc_test(
+    name = "test_mcp_transport_stdio",
+    srcs = ["test_mcp_transport_stdio.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
 # User-level mcp.json parsing: HTTP/stdio entries, $VAR expansion, validation.
 cc_test(
     name = "test_mcp_config",
