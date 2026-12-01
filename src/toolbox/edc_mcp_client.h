@@ -71,6 +71,9 @@ extern enum edc_mcp_client_state edc_mcp_client_state(struct edc_mcp_client *c);
  * connection; the client is left in FAILED state with its pending requests dropped. */
 extern void edc_mcp_client_set_disconnect_cb(struct edc_mcp_client *c, edc_mcp_disconnected_fn fn, void *ctx);
 
+/* Test seam: fire one periodic-refresh tick immediately (production waits 60s). */
+extern void edc_mcp_client_refresh_tick_for_test(struct edc_mcp_client *c);
+
 /* Free a tool list returned to the tools callback. */
 extern void edc_mcp_tool_list_free(struct edc_mcp_tool_list *list);
 

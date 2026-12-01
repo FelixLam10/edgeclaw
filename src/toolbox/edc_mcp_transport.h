@@ -67,6 +67,10 @@ extern void edc_mcp_transport_set_callbacks(struct edc_mcp_transport *t, edc_mcp
  * on the runner thread; pending queued replies are dropped (their reply structs freed). */
 extern void edc_mcp_transport_free(struct edc_mcp_transport *t);
 
+/* The loop this transport's callbacks fire on (the runner loop). Exposed so edc_mcp_client can
+ * arm its periodic tools/list refresh timer on the same loop. */
+extern struct uv_loop_s *edc_mcp_transport_loop(struct edc_mcp_transport *t);
+
 /* Test seam: expose the shared reply-queue plumbing so a unit test can push a synthetic reply
  * onto a transport and assert it reaches reply_fn on the runner thread. Production never uses
  * this. Returns false if the transport is closing. */

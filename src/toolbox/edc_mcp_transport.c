@@ -308,6 +308,11 @@ void edc_mcp_transport_free(struct edc_mcp_transport *t)
     edc_mcp_transport_base_free(t);
 }
 
+struct uv_loop_s *edc_mcp_transport_loop(struct edc_mcp_transport *t)
+{
+    return t ? (struct uv_loop_s *)t->loop : NULL;
+}
+
 bool edc_mcp_transport_inject_reply_for_test(struct edc_mcp_transport *t, struct edc_mcp_reply *reply)
 {
     return edc_mcp_transport_enqueue_reply(t, reply);

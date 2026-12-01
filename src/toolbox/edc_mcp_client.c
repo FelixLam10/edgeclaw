@@ -6,6 +6,26 @@
 #include "sds.h"
 #include <stdlib.h>
 #include <string.h>
+#include "uv.h"
+
+/* Without a server-push notification channel (independent GET SSE is not implemented), poll
+ * tools/list periodically so tool-set changes still reach the model. */
+#define EDC_MCP_REFRESH_INTERVAL_MS 60000
+
+struct edc_mcp_client;
+static void client_refresh_tick(uv_timer_t *timer);
+
+/* Heap-allocated so uv_close's async callback can free it after edc_mcp_client is gone. */
+struct refresh_holder
+{
+    uv_timer_t timer;
+    struct edc_mcp_client *client;
+};
+static void refresh_holder_closed(uv_handle_t *h)
+{
+    struct refresh_holder *holder = (struct refresh_holder *)h;
+    free(holder);
+}
 
 /* One in-flight request's purpose. initialize/tools_list are serialized; tools/call may be
  * concurrent, so each id carries its own kind. */
@@ -36,6 +56,7 @@ struct edc_mcp_client
     struct pending *pending;
     struct edc_mcp_tool_list tools; /* last known good tool list (owned) */
     bool have_tools;
+    struct refresh_holder *refresh; /* periodic tools/list fallback (no GET SSE) */
 
     edc_mcp_tools_fn tools_fn;
     edc_mcp_call_fn call_fn;
@@ -242,6 +263,17 @@ struct edc_mcp_client *edc_mcp_client_new(struct edc_mcp_transport *transport, c
     c->call_fn = call_fn;
     c->ctx = ctx;
     c->state = EDC_MCP_CLIENT_DISCONNECTED;
+    /* Periodic tools/list refresh: the fallback when the server has no push channel. The timer
+     * is heap-allocated so its async close callback can outlive the client. */
+    c->refresh = calloc(1, sizeof(*c->refresh));
+    if (c->refresh)
+    {
+        c->refresh->client = c;
+        c->refresh->timer.data = c->refresh;
+        uv_timer_init((uv_loop_t *)edc_mcp_transport_loop(transport), &c->refresh->timer);
+        uv_timer_start(&c->refresh->timer, client_refresh_tick, EDC_MCP_REFRESH_INTERVAL_MS,
+                       EDC_MCP_REFRESH_INTERVAL_MS);
+    }
     /* Bind the transport to this client: replies/notifications now drive our state machine. */
     edc_mcp_transport_set_callbacks(transport, on_reply, on_notify, on_disconnect, c);
     return c;
@@ -257,6 +289,14 @@ void edc_mcp_client_free(struct edc_mcp_client *c)
         struct pending *next = p->next;
         pending_remove_free(c, p);
         p = next;
+    }
+    if (c->refresh)
+    {
+        c->refresh->client = NULL; /* tick after this point is a no-op */
+        uv_timer_stop(&c->refresh->timer);
+        if (!uv_is_closing((uv_handle_t *)&c->refresh->timer))
+            uv_close((uv_handle_t *)&c->refresh->timer, refresh_holder_closed);
+        /* holder is freed by refresh_holder_closed, not here. */
     }
     edc_mcp_tool_list_free(&c->tools);
     sdsfree(c->protocol_version);
@@ -321,6 +361,20 @@ void edc_mcp_client_refresh_tools(struct edc_mcp_client *c)
     p->next = c->pending;
     c->pending = p;
     send_list_page(c, p);
+}
+
+static void client_refresh_tick(uv_timer_t *timer)
+{
+    struct refresh_holder *holder = (struct refresh_holder *)timer->data;
+    struct edc_mcp_client *c = holder ? holder->client : NULL;
+    if (c && c->state == EDC_MCP_CLIENT_READY)
+        edc_mcp_client_refresh_tools(c);
+}
+
+void edc_mcp_client_refresh_tick_for_test(struct edc_mcp_client *c)
+{
+    if (c && c->state == EDC_MCP_CLIENT_READY)
+        edc_mcp_client_refresh_tools(c);
 }
 
 void edc_mcp_client_set_disconnect_cb(struct edc_mcp_client *c, edc_mcp_disconnected_fn fn, void *ctx)

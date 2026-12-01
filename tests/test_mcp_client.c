@@ -152,6 +152,24 @@ int main(void)
     for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
     CHECK(o.result_calls == 1, "late reply after cancel ignored (calls=%d)", o.result_calls);
 
+    printf("-- periodic refresh fallback\n");
+    {
+        int before = f->nframes;
+        int tools_before = o.tools_calls;
+        edc_mcp_client_refresh_tick_for_test(c);
+        CHECK(f->nframes == before + 1 && strstr(f->frames[before], "tools/list") != NULL,
+              "refresh tick sent tools/list");
+        /* Parse the id from the frame we just sent so the test does not hardcode next_id. */
+        cJSON *sent = cJSON_Parse(f->frames[before]);
+        cJSON *idn = sent ? cJSON_GetObjectItem(sent, "id") : NULL;
+        int64_t list_id = cJSON_IsNumber(idn) ? (int64_t)idn->valuedouble : -1;
+        if (sent) cJSON_Delete(sent);
+        edc_mcp_transport_inject_reply_for_test(t, reply_with_result(list_id, "{\"tools\":[{\"name\":\"z\"}]}"));
+        for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
+        CHECK(o.tools_calls == tools_before + 1, "refresh tick led to tools_fn (got %d->%d)",
+              tools_before, o.tools_calls);
+    }
+
     edc_mcp_client_free(c);
     edc_mcp_transport_free(t);
     for (int i = 0; i < 20; i++) uv_run(&loop, UV_RUN_NOWAIT);
