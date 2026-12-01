@@ -21,22 +21,40 @@
  * spawned detached (own process group) and killed as a group on close, so an npx wrapper cannot
  * leave an orphaned grandchild. Its environment is the shell whitelist plus configured env only. */
 
+/* One queued stdin write. Each frame owns its uv_write_t and buffer so several tools/call can
+ * be in flight without one write overwriting the next. */
+struct write_node
+{
+    uv_write_t req;                 /* req.data points back to the owning write_node */
+    struct stdio_impl *owner;
+    sds buf;                        /* frame + trailing newline */
+    struct write_node *next;
+};
+
+/* An in-flight request id, with its own deadline timer. A server may have several concurrent
+ * tools/call; each gets a timer so one slow call cannot mask another's timeout. */
+struct inflight
+{
+    int64_t id;
+    uv_timer_t timer;              /* timer.data points back to the owning inflight */
+    struct stdio_impl *owner;      /* needed by the timer callback */
+    struct inflight *next;
+};
+
 struct stdio_impl
 {
     uv_process_t proc;
     uv_pipe_t stdin_pipe;
     uv_pipe_t stdout_pipe;
     uv_pipe_t stderr_pipe;
-    uv_timer_t timeout;     /* one timer, re-armed per request */
-    int64_t pending_id;     /* id we are waiting for (0 = none) */
-    sds out_buf;            /* partial stdout line */
-    sds write_buf;          /* pending stdin write (serialised) */
-    uv_write_t write_req;
-    bool writing;
-    bool write_pending;     /* a frame was queued while a write was in flight */
+    sds out_buf;                 /* partial stdout line */
+    struct write_node *write_q;  /* FIFO of frames to write to stdin */
+    int writes_in_flight;        /* number of uv_write calls currently outstanding */
+    uv_loop_t *transport_loop;   /* runner loop, for inflight timers */
+    struct inflight *inflight;   /* ids we are waiting on, each with a timer */
     bool exited;
     bool closing;
-    int pending_closes;     /* handles still owing a close callback before im can be freed */
+    int pending_closes;          /* base handles owing a close callback before im can be freed */
     struct edc_mcp_transport *transport;
     int timeout_ms;
 };
@@ -48,7 +66,19 @@ static void stdio_handle_closed(uv_handle_t *handle)
     if (--im->pending_closes == 0)
     {
         if (im->out_buf) sdsfree(im->out_buf);
-        if (im->write_buf) sdsfree(im->write_buf);
+        while (im->write_q)
+        {
+            struct write_node *n = im->write_q;
+            im->write_q = n->next;
+            sdsfree(n->buf);
+            free(n);
+        }
+        while (im->inflight)
+        {
+            struct inflight *n = im->inflight;
+            im->inflight = n->next;
+            free(n);
+        }
         free(im);
     }
 }
@@ -71,20 +101,65 @@ static void kill_process_group(struct stdio_impl *im)
 #endif
 }
 
-static void on_timeout(uv_timer_t *timer)
+/* Remove and free one inflight node (its timer must be stopped by the caller if still live). */
+static void inflight_remove(struct stdio_impl *im, struct inflight *node)
 {
-    struct stdio_impl *im = (struct stdio_impl *)timer->data;
-    if (!im || im->pending_id == 0)
+    struct inflight **pp = &im->inflight;
+    while (*pp && *pp != node)
+        pp = &(*pp)->next;
+    if (*pp == node)
+        *pp = node->next;
+    free(node);
+}
+
+static struct inflight *inflight_find(struct stdio_impl *im, int64_t id)
+{
+    for (struct inflight *p = im->inflight; p; p = p->next)
+        if (p->id == id)
+            return p;
+    return NULL;
+}
+
+/* Timer close callback: free the node once libuv is done with its embedded timer. */
+static void inflight_timer_closed(uv_handle_t *handle)
+{
+    struct inflight *node = (struct inflight *)handle->data;
+    /* The node was already unlinked by inflight_finish; free it here. */
+    free(node);
+}
+
+/* Finish an inflight with a reply: stop its timer, unlink it, and defer the free to the timer's
+ * close callback. */
+static void inflight_finish(struct stdio_impl *im, struct inflight *node)
+{
+    if (!node)
+        return;
+    struct inflight **pp = &im->inflight;
+    while (*pp && *pp != node)
+        pp = &(*pp)->next;
+    if (*pp == node)
+        *pp = node->next;
+    if (!uv_is_closing((uv_handle_t *)&node->timer))
+        uv_close((uv_handle_t *)&node->timer, inflight_timer_closed);
+    else
+        free(node);
+}
+
+static void on_inflight_timeout(uv_timer_t *timer)
+{
+    struct inflight *node = (struct inflight *)timer->data;
+    struct stdio_impl *im = node ? node->owner : NULL;
+    if (!im || im->closing)
         return;
     struct edc_mcp_reply *reply = calloc(1, sizeof(*reply));
     if (reply)
     {
-        reply->id = im->pending_id;
+        reply->id = node->id;
         reply->error = sdsnew("MCP stdio: request timed out");
         if (!edc_mcp_transport_enqueue_reply(im->transport, reply))
             edc_mcp_reply_free(reply);
     }
-    im->pending_id = 0;
+    inflight_finish(im, node); /* stops timer, unlinks, defers free to close cb */
 }
 
 /* Parse one stdout line as a JSON-RPC frame and route it. */
@@ -120,11 +195,7 @@ static void handle_line(struct stdio_impl *im, sds line)
                 cJSON *result = edc_mcp_jsonrpc_result(root);
                 reply->result = result ? cJSON_Duplicate(result, 1) : NULL;
             }
-            if (im->pending_id == id)
-            {
-                uv_timer_stop(&im->timeout);
-                im->pending_id = 0;
-            }
+            inflight_finish(im, inflight_find(im, id));
             if (!edc_mcp_transport_enqueue_reply(im->transport, reply))
                 edc_mcp_reply_free(reply);
         }
@@ -146,18 +217,19 @@ static void on_stdout(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
     if (nread < 0)
     {
         if (buf && buf->base) free(buf->base);
-        /* EOF / error: if a request was in flight, fail it. */
-        if (im->pending_id && !im->closing)
+        /* EOF / error: fail every request still in flight. */
+        while (im->inflight && !im->closing)
         {
+            struct inflight *node = im->inflight;
             struct edc_mcp_reply *reply = calloc(1, sizeof(*reply));
             if (reply)
             {
-                reply->id = im->pending_id;
+                reply->id = node->id;
                 reply->error = sdsnew("MCP stdio: server exited");
                 if (!edc_mcp_transport_enqueue_reply(im->transport, reply))
                     edc_mcp_reply_free(reply);
             }
-            im->pending_id = 0;
+            inflight_finish(im, node);
         }
         return;
     }
@@ -200,19 +272,44 @@ static void alloc_buf(uv_handle_t *handle, size_t suggested, uv_buf_t *buf)
     buf->len = suggested;
 }
 
+static void on_write(uv_write_t *req, int status);
+
+/* Write the head of the queue if no write is in flight. */
+static void flush_write_q(struct stdio_impl *im)
+{
+    if (im->closing || im->exited || !im->write_q)
+        return;
+    /* libuv tracks in-flight writes via the uv_write_t itself, so "no write in flight" is
+     * represented by an empty marker: we keep at most one uv_write pending by checking whether
+     * the head node's req has been issued. A node issued flag is not needed -- uv_write's
+     * completion always calls on_write, which frees the head and flushes the next. We gate with
+     * a simple counter on the impl. */
+    if (im->writes_in_flight > 0)
+        return;
+    struct write_node *node = im->write_q;
+    uv_buf_t wb = uv_buf_init(node->buf, (unsigned int)sdslen(node->buf));
+    node->req.data = node; /* on_write needs the node to reach im via owner */
+    im->writes_in_flight++;
+    uv_write(&node->req, (uv_stream_t *)&im->stdin_pipe, &wb, 1, on_write);
+}
+
 static void on_write(uv_write_t *req, int status)
 {
-    struct stdio_impl *im = (struct stdio_impl *)req->data;
-    if (status < 0)
+    struct write_node *node = (struct write_node *)req->data;
+    struct stdio_impl *im = node ? node->owner : NULL;
+    if (status < 0 && im)
         log_warn("mcp stdio: write failed: %s", uv_strerror(status));
-    im->writing = false;
-    if (im->write_pending && !im->closing && !im->exited)
+    if (im)
     {
-        im->write_pending = false;
-        im->writing = true;
-        uv_buf_t wb = uv_buf_init(im->write_buf, (unsigned int)sdslen(im->write_buf));
-        im->write_req.data = im;
-        uv_write(&im->write_req, (uv_stream_t *)&im->stdin_pipe, &wb, 1, on_write);
+        if (im->writes_in_flight > 0) im->writes_in_flight--;
+        /* Pop and free the completed node. */
+        if (im->write_q == node)
+        {
+            im->write_q = node->next;
+            sdsfree(node->buf);
+            free(node);
+        }
+        flush_write_q(im);
     }
 }
 
@@ -221,28 +318,34 @@ static void stdio_send(struct edc_mcp_transport *t, const char *frame)
     struct stdio_impl *im = (struct stdio_impl *)edc_mcp_transport_impl(t);
     if (!im || im->exited || im->closing)
         return;
-    /* Newline-delimited JSON-RPC. Queue the write (only one in flight). */
-    if (im->write_buf)
-        sdsfree(im->write_buf);
-    im->write_buf = sdscatprintf(sdsnew(frame), "\n");
-    /* Track the pending id for timeout. */
+    /* One inflight tracker (with its own timeout) per request id. */
     cJSON *root = cJSON_Parse(frame);
     cJSON *idnode = root ? cJSON_GetObjectItem(root, "id") : NULL;
     if (cJSON_IsNumber(idnode))
     {
-        im->pending_id = (int64_t)idnode->valuedouble;
-        uv_timer_start(&im->timeout, on_timeout, (uint64_t)im->timeout_ms, 0);
+        int64_t id = (int64_t)idnode->valuedouble;
+        if (!inflight_find(im, id))
+        {
+            struct inflight *n = calloc(1, sizeof(*n));
+            n->id = id;
+            n->owner = im;
+            n->timer.data = n;
+            n->next = im->inflight;
+            im->inflight = n;
+            uv_timer_init(im->transport_loop, &n->timer);
+            uv_timer_start(&n->timer, on_inflight_timeout, (uint64_t)im->timeout_ms, 0);
+        }
     }
     if (root) cJSON_Delete(root);
-    if (im->writing)
-    {
-        im->write_pending = true; /* on_write will flush the newer write_buf */
-        return;
-    }
-    im->writing = true;
-    uv_buf_t wb = uv_buf_init(im->write_buf, (unsigned int)sdslen(im->write_buf));
-    im->write_req.data = im;
-    uv_write(&im->write_req, (uv_stream_t *)&im->stdin_pipe, &wb, 1, on_write);
+
+    /* Queue the frame (newline-delimited). */
+    struct write_node *node = calloc(1, sizeof(*node));
+    node->owner = im;
+    node->buf = sdscatprintf(sdsnew(frame), "\n");
+    struct write_node **pp = &im->write_q;
+    while (*pp) pp = &(*pp)->next;
+    *pp = node;
+    flush_write_q(im);
 }
 
 static void stdio_cancel(struct edc_mcp_transport *t, int64_t id)
@@ -250,11 +353,7 @@ static void stdio_cancel(struct edc_mcp_transport *t, int64_t id)
     struct stdio_impl *im = (struct stdio_impl *)edc_mcp_transport_impl(t);
     if (!im)
         return;
-    if (im->pending_id == id)
-    {
-        uv_timer_stop(&im->timeout);
-        im->pending_id = 0;
-    }
+    inflight_finish(im, inflight_find(im, id));
     /* A running stdio call cannot be preempted mid-step; for simplicity cancel kills the whole
      * server, which is then respawned by the client state machine. */
     kill_process_group(im);
@@ -266,14 +365,24 @@ static void stdio_close(struct edc_mcp_transport *t)
     if (!im)
         return;
     im->closing = true;
-    uv_timer_stop(&im->timeout);
+    /* Fail/close all inflight timers. Their timers close via inflight_finish's close callback,
+     * which frees the node; they do NOT count toward the base-handle ledger below. */
+    while (im->inflight)
+        inflight_finish(im, im->inflight);
+    /* Drop queued writes without issuing them. */
+    while (im->write_q)
+    {
+        struct write_node *n = im->write_q;
+        im->write_q = n->next;
+        sdsfree(n->buf);
+        free(n);
+    }
     kill_process_group(im);
-    im->pending_closes = 5; /* proc + stdin + stdout + stderr + timeout */
+    im->pending_closes = 4; /* proc + stdin + stdout + stderr */
     close_handle((uv_handle_t *)&im->proc);
     close_handle((uv_handle_t *)&im->stdin_pipe);
     close_handle((uv_handle_t *)&im->stdout_pipe);
     close_handle((uv_handle_t *)&im->stderr_pipe);
-    close_handle((uv_handle_t *)&im->timeout);
 }
 
 static void on_proc_exit(uv_process_t *proc, int64_t exit_status, int term_signal)
@@ -300,16 +409,15 @@ struct edc_mcp_transport *edc_mcp_transport_stdio_new(struct uv_loop_s *loop, co
         return NULL;
     }
     im->transport = t;
+    im->transport_loop = (uv_loop_t *)loop;
     im->timeout_ms = timeout_ms > 0 ? timeout_ms : 15000;
     im->stdin_pipe.data = im;
     im->stdout_pipe.data = im;
     im->stderr_pipe.data = im;
     im->proc.data = im;
-    im->timeout.data = im;
     uv_pipe_init((uv_loop_t *)loop, &im->stdin_pipe, 0);
     uv_pipe_init((uv_loop_t *)loop, &im->stdout_pipe, 0);
     uv_pipe_init((uv_loop_t *)loop, &im->stderr_pipe, 0);
-    uv_timer_init((uv_loop_t *)loop, &im->timeout);
 
     /* argv: command followed by args. */
     char *argv[256];
@@ -396,7 +504,6 @@ struct edc_mcp_transport *edc_mcp_transport_stdio_new(struct uv_loop_s *loop, co
     if (rc != 0)
     {
         log_error("mcp stdio: uv_spawn failed: %s", uv_strerror(rc));
-        uv_close((uv_handle_t *)&im->timeout, NULL);
         uv_close((uv_handle_t *)&im->stdin_pipe, NULL);
         uv_close((uv_handle_t *)&im->stdout_pipe, NULL);
         uv_close((uv_handle_t *)&im->stderr_pipe, NULL);

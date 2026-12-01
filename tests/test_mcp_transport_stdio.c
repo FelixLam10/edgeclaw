@@ -37,6 +37,7 @@ struct ctx
     uv_thread_t runner_tid;
     int reply_on_runner;
     int result_ok;
+    int64_t got_ids[8];   /* ids of replies, to verify none were lost */
     uv_loop_t *loop;
     volatile int runner_stop;
 };
@@ -44,6 +45,8 @@ struct ctx
 static void on_reply(void *p, struct edc_mcp_reply *reply)
 {
     struct ctx *c = p;
+    int slot = c->replies < 8 ? c->replies : 7;
+    c->got_ids[slot] = reply->id;
     c->replies++;
     uv_thread_t self = uv_thread_self();
     c->reply_on_runner = uv_thread_equal(&self, &c->runner_tid);
@@ -104,6 +107,37 @@ int main(void)
         CHECK(c.reply_on_runner, "reply_fn ran on the runner loop thread");
         CHECK(c.result_ok, "reply carried the parsed result across the split write");
         edc_mcp_transport_free(t);
+    }
+
+    /* Concurrent writes: queue three requests before any reply arrives. The old single-buffer
+     * writer dropped frames here; the FIFO queue must deliver all three with their own ids. */
+    printf("\n-- concurrent writes (3 in-flight tools/call)\n");
+    {
+        c.replies = 0;
+        c.result_ok = 1;
+        cJSON *args = cJSON_CreateArray();
+        cJSON_AddItemToArray(args, cJSON_CreateString(script));
+        struct edc_mcp_transport *t2 =
+            edc_mcp_transport_stdio_new(&loop, "python3", args, NULL, NULL, 5000, NULL, on_reply, on_notify, &c);
+        cJSON_Delete(args);
+        CHECK(t2 != NULL, "second transport created");
+        if (t2)
+        {
+            for (int64_t id = 11; id <= 13; id++)
+            {
+                sds frame = edc_mcp_jsonrpc_request(id, "tools/call", NULL);
+                edc_mcp_transport_send(t2, frame);
+                sdsfree(frame);
+            }
+            for (int i = 0; i < 300 && c.replies < 3; i++)
+                uv_sleep(10);
+            CHECK(c.replies == 3, "all three replies delivered (got %d)", c.replies);
+            int ids = 0;
+            for (int i = 0; i < c.replies && i < 8; i++)
+                if (c.got_ids[i] >= 11 && c.got_ids[i] <= 13) ids++;
+            CHECK(ids == 3, "all three ids accounted for (got %d)", ids);
+            edc_mcp_transport_free(t2);
+        }
     }
 
     for (int i = 0; i < 50; i++) uv_run(&loop, UV_RUN_NOWAIT);
