@@ -45,10 +45,15 @@ Command-line options, all answered before the configuration or the database is t
 so they work even when the binary cannot start: `--version` (version, schema, build time
 and platform), `--help` / `-h` (usage), `--update-check` (ask the release list and report
 what it found, plus `--pre` to include pre-releases and `--current <ver>` to compare
-against a version other than this build's), and the sandbox override — `--no-sandbox` or
+against a version other than this build's), the sandbox override — `--no-sandbox` or
 `--sandbox=off` to disable it for this run, `--sandbox` or `--sandbox=on` to force it on
-where the platform allows. None of them writes `config.json`. With no arguments it starts
-the interface.
+where the platform allows — and the session-memo extraction override — `--memo-extract` to
+enable the automatic background extraction for this run, `--no-memo-extract` to force it
+off. Automatic session-memo extraction is **off by default**: tasks can record durable
+knowledge themselves with `memory_write`, so the idle-time extractor is opt-in; set
+`"memo_extract": true` in `config.json` to persist it across runs. `--mcp` / `--no-mcp` force the
+MCP client on/off for one run (otherwise config.json's `mcp.enabled`, default on). None of the
+flags writes `config.json`. With no arguments it starts the interface.
 
 While the input starts with `/`, a completion list hangs just below it: `↑`/`↓` move
 the selection, `Tab` completes it, `Esc` dismisses it. `Enter` sends what you typed —
@@ -73,6 +78,43 @@ earn a permanent cell, so the shell-like syntax is reported by `/shell` (and, wh
 matters, by the input line itself). The empty input box's placeholder points at `/help`.
 
 Type a message in the input box and press Enter. Conversations are saved per session under `workspace/<session_id>/`.
+
+## MCP Servers
+
+EdgeClaw can use tools from [Model Context Protocol](https://modelcontextprotocol.io/) servers.
+Servers are configured only in the user-level file `~/.edgeclaw/mcp.json` (mode 0600); a
+project directory never supplies MCP servers, so cloning a repository cannot make EdgeClaw
+run a command from it. Start with `--no-mcp` to disable MCP for one run; set
+`"mcp": { "enabled": false }` in `config.json` to persist that choice.
+
+```jsonc
+{
+  "mcpServers": {
+    "obsidian": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer $OBSIDIAN_TOKEN" }
+    },
+    "local": {
+      "command": "node",
+      "args": ["/home/you/mcp-server/index.js"],
+      "env": { "LOG_LEVEL": "info" }
+    }
+  }
+}
+```
+
+A server with `url` uses Streamable HTTP; one with `command` uses stdio (relative paths resolve
+against the session's working directory). `$VAR` / `${VAR}` in any string are expanded from the
+process environment; an unset variable fails that server with a clear error. Each tool appears
+as `mcp__<server>__<tool>` and is **deferred** by default (named in the prompt, no schema in the
+`tools` field unless you set `"exposure": "direct"`). Use `/mcp` to see connection state and
+reconnect/disable/enable a server.
+
+Two operational notes: a stdio command's executable and script must sit on sandbox-allowed
+paths (add them with `/sandbox add-ro` / `add-rw` if they live outside your HOME and the system
+directories), and HTTP servers receive a long-lived GET SSE stream for tool-change
+notifications, with a 60s `tools/list` poll as fallback. See `docs/mcp.zh.md` for the full
+configuration reference and troubleshooting.
 
 ## Shell Architecture
 
@@ -608,6 +650,9 @@ splits words, and nothing is expanded (no `$VAR`, globs or backticks):
 | `/skill` | List the skills — ours, plus any found in a `.claude` / `.agents` / `.pi` / `.opencode` skills directory |
 | `/skill <name> [args…]` | Run a skill directly: its `SKILL.md` body goes into this task wrapped in a `<skill name=… location=…>` block (so the model knows where the skill's relative paths hang off); the args are substituted, or appended after the closing tag when the body has none. Same as a prompt body, the text is a **document**: one task, verbatim. `--new-group` / `--group <id>` place it, exactly as for `/prompt` |
 | `/reload` | Re-read the resource files and rebuild the cached system prompt (a skill or AGENTS.md edited on disk takes effect; `config.json` still needs a restart) |
+| `/mcp` | List configured MCP servers and their state (server tools are shown in the prompt's tool section) |
+| `/mcp reconnect <name>` | Reconnect one MCP server (restarts its transport and re-registers its tools) |
+| `/mcp disable <name>` / `/mcp enable <name>` | Stop or start one MCP server for this run (does not edit `mcp.json`) |
 | `/connect` | Guided setup: choose a provider, API key, and model (three-step wizard). Below the provider list, pinned so it never scrolls out of view, a **Custom endpoint** row covers an endpoint the catalog does not list: the wizard then asks for base URL, API key, model id and context window (five steps). Pasting a base URL into the provider search box carries it straight through |
 | `/update` | Install a newer release, if one is available: shows the version and what updating costs, then runs the installer. Only a copy the installer put there can update itself; anything else gets the command to run by hand. The app never restarts itself |
 | `/encrypt` | Turn encryption back on after choosing "no encryption" at setup: prompts for a passphrase and re-encrypts the stored API key. Refuses when a key is already loaded |

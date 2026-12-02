@@ -40,6 +40,8 @@ void edc_tool_free(struct edc_tool *tool)
     sdsfree(tool->desc);
     sdsfree(tool->snippet);
     sdsfree(tool->guidelines);
+    if (tool->raw_schema)
+        cJSON_Delete(tool->raw_schema);
 
     if (tool->priv_free_fn && tool->priv)
     {
@@ -81,6 +83,16 @@ void edc_tool_set_guidelines(struct edc_tool *tool, const char *lines)
         return;
     sdsfree(tool->guidelines);
     tool->guidelines = lines ? sdsnew(lines) : NULL;
+}
+
+/* Install a raw JSON Schema as the tool's parameter schema (takes ownership). */
+void edc_tool_set_raw_schema(struct edc_tool *tool, cJSON *schema)
+{
+    if (!tool)
+        return;
+    if (tool->raw_schema)
+        cJSON_Delete(tool->raw_schema);
+    tool->raw_schema = schema;
 }
 
 void edc_tool_set_scope(struct edc_tool *tool, uint32_t scope)

@@ -20,6 +20,7 @@
 #include "edc_task_group.h"
 #include "edc_toolbox_actor.h"
 #include "edc_toolbox.h"
+#include "edc_mcp_registry.h"
 #include "edc_toolset.h"
 #include "edc_turn.h"
 #include "edc_semver.h"
@@ -69,6 +70,7 @@ struct edc_app
 {
     struct edc_config *config;
     struct edc_toolbox *toolbox;
+    struct edc_mcp_registry *mcp_registry; /* NULL when MCP is disabled */
     struct edc_scheduler *scheduler;
 
     edc_actor_t *channel_actor;
@@ -219,7 +221,7 @@ edc_actor_t *edc_app_channel_actor(const struct edc_app *app)
     return app ? app->channel_actor : NULL;
 }
 
-struct edc_app *edc_app_new(bool setup, int sandbox_override)
+struct edc_app *edc_app_new(bool setup, int sandbox_override, int memo_extract_override, int mcp_override)
 {
     sds edc_home = edc_config_resolve_bc_home();
 
@@ -251,6 +253,14 @@ struct edc_app *edc_app_new(bool setup, int sandbox_override)
 
     if (sandbox_override >= 0)
         app->config->enable_sandbox = (sandbox_override != 0);
+
+    /* Per-run override for the automatic session-memo extraction (--memo-extract /
+     * --no-memo-extract). -1 keeps whatever config.json said (default off); never persisted. */
+    if (memo_extract_override >= 0)
+        app->config->memo_extract = (memo_extract_override != 0);
+    /* Per-run MCP override (--no-mcp). -1 keeps config.json's mcp.enabled. */
+    if (mcp_override >= 0)
+        app->config->mcp_enabled = (mcp_override != 0);
 
     /* "Forced on" cannot be honoured without a backend: say so, do not pretend. */
     if (app->config->enable_sandbox && !edc_platform_has_sandbox())
@@ -298,6 +308,19 @@ struct edc_app *edc_app_new(bool setup, int sandbox_override)
 
     edc_context_set_tool_section_provider(app_tool_section, app->toolbox);
     edc_llm_request_bind_group_tools(app_group_tools, app->toolbox);
+
+    /* MCP registry: builds transports + clients from ~/.edgeclaw/mcp.json and registers their
+     * tools into the toolbox. Created before the runner starts; its async replies are delivered
+     * on the runner loop. A disabled/missing config yields NULL and no MCP tools. */
+    {
+        sds cacert = app->config->workspace
+                         ? edc_path_join(app->config->workspace, "ssl", "cacert.pem", NULL)
+                         : NULL;
+        app->mcp_registry = edc_mcp_registry_new(&app->runner->loop, app->config, app->toolbox,
+                                                 app->scheduler, cacert);
+        edc_mcp_registry_set_global(app->mcp_registry);
+        sdsfree(cacert);
+    }
 
     if (app->config->update_check)
     {
@@ -408,6 +431,15 @@ void edc_app_shutdown(struct edc_app *app)
 {
     if (!app || app->shutdown_done)
         return;
+
+    /* Free MCP before the runner loop stops: transports close uv_async handles whose close
+     * callbacks need the loop alive, and tools must be unregistered before the toolbox dies. */
+    if (app->mcp_registry)
+    {
+        edc_mcp_registry_free(app->mcp_registry);
+        edc_mcp_registry_set_global(NULL);
+        app->mcp_registry = NULL;
+    }
 
     edc_actor_runner_free(app->runner);
     app->runner = NULL;

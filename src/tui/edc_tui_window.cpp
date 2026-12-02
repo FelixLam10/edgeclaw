@@ -104,6 +104,64 @@ class ChatPaneRouter : public ::ftxui::ComponentBase
 // compares only the raw input bytes).
 static const ::ftxui::Event kFocusIn = ::ftxui::Event::Special("\x1b[I");
 
+/* Is this event an Alt+Enter in one of the encodings terminals use?
+ *
+ * The classic encoding is ESC followed by CR (raw mode, ICRNL off) or LF: ftxui's
+ * parser fuses those two bytes into one Event::Special({27,13}) / {27,10}.
+ *
+ * Terminals using the kitty keyboard protocol (also WezTerm/Ghostty) instead send
+ * a CSI-u sequence: ESC [ <keycode> ; <modifiers> u, with modifier 3 = Alt. Enter
+ * is keycode 13 (CR) -- 10 (LF) is accepted too -- and the extended form adds a
+ * ':<event>' field. xterm's modifyOtherKeys sends ESC [ 27 ; <modifiers> ; <keycode> ~,
+ * again with modifier 3 for Alt. Older code only recognised the two-byte form, so on
+ * those terminals Alt+Enter was silently typed as text (the two lines ran together)
+ * rather than inserting a newline.
+ *
+ * Matching the raw input bytes is safe: these are all complete CSI sequences that
+ * cannot occur as typed text, and Event equality already compares only input bytes. */
+static bool IsAltEnter(const ::ftxui::Event &event)
+{
+    const std::string &in = event.input();
+
+    // Classic ESC+CR / ESC+LF.
+    if (in.size() == 2 && in[0] == 27 && (in[1] == 13 || in[1] == 10))
+        return true;
+
+    // kitty CSI-u: ESC [ 13 (or 10) ; 3 [ : <event>] u, with an optional leading
+    // '>' (kitty's "disambiguate escape codes" prefix).
+    if (in.size() >= 6 && in[0] == 27 && in[1] == '[')
+    {
+        size_t i = 2;
+        if (in[i] == '>')
+            ++i;
+        const size_t semi = in.find(';', i);
+        if (semi != std::string::npos)
+        {
+            const std::string key = in.substr(i, semi - i);
+            if (key == "13" || key == "10")
+            {
+                // The modifier field runs to the next ':' or ';', or to the final
+                // 'u' when it is the last field (the common "13;3u" form).
+                const size_t mod_end = in.find_first_of(":;u", semi + 1);
+                if (mod_end != std::string::npos &&
+                    in.compare(semi + 1, mod_end - semi - 1, "3") == 0 &&
+                    in.back() == 'u')
+                    return true;
+            }
+        }
+
+        // xterm modifyOtherKeys: ESC [ 27 ; 3 ; 13 ~ (modifier 3 = Alt, key 13 = Enter).
+        // The prefix "\x1b[27;3;" is 7 bytes (ESC + "[27;3;").
+        if (in.compare(0, 7, "\x1b[27;3;") == 0 && in.size() >= 10)
+        {
+            const std::string tail = in.substr(7);
+            if (tail == "13~" || tail == "10~")
+                return true;
+        }
+    }
+    return false;
+}
+
 // Ctrl+C pressed twice within this window quits; a lone press only clears the input box.
 constexpr auto kQuitWindow = std::chrono::milliseconds(1500);
 
@@ -225,7 +283,8 @@ ActiveTaskTodos ActiveTaskTodosOf(const TaskSnapshot *snap)
 
 } // namespace
 
-TUIWindow::TUIWindow(int sandbox_override, std::shared_ptr<const port::ITerminalInfo> terminal)
+TUIWindow::TUIWindow(int sandbox_override, int memo_extract_override, int mcp_override,
+                     std::shared_ptr<const port::ITerminalInfo> terminal)
     : input_text_(""), terminal_(terminal ? std::move(terminal) : port::TerminalInfo::Shared())
 {
     // Models first: the chat view renders them, the dispatcher writes them.
@@ -340,7 +399,8 @@ TUIWindow::TUIWindow(int sandbox_override, std::shared_ptr<const port::ITerminal
         app_->RequestChatBubblePage(chat_model_->session_id(), cursor, 200);
     });
 
-    app_ = std::make_unique<port::AppFacade>(sandbox_override, this, dispatcher_.get());
+    app_ = std::make_unique<port::AppFacade>(sandbox_override, memo_extract_override, mcp_override,
+                                            this, dispatcher_.get());
 
     // AppFacade is not Ready() (after logging the reason) when the app cannot
     // start: unreadable config, undecryptable API key, no terminal for the
@@ -1432,14 +1492,11 @@ bool TUIWindow::HandleHistoryEvent(::ftxui::Event event)
 
 bool TUIWindow::HandleNormalEvent(::ftxui::Event event)
 {
-    // Alt+Enter arrives as ESC-prefixed Return: the terminal (raw mode, ICRNL off)
-    // sends CR for Enter, and Alt adds the ESC prefix, so the parser emits a single
-    // Special({27, 13}). ESC+LF is accepted too for terminals that send LF. Insert a
-    // newline via a synthetic character event, which reuses the Input's cursor and
-    // UTF-8 handling without firing on_enter.
-    static const auto kAltEnterCR = ::ftxui::Event::Special(std::string({27, 13}));
-    static const auto kAltEnterLF = ::ftxui::Event::Special(std::string({27, 10}));
-    if (event == kAltEnterCR || event == kAltEnterLF)
+    // Alt+Enter inserts a newline via a synthetic character event, which reuses the
+    // Input's cursor/UTF-8 handling without firing on_enter. Terminals encode the
+    // chord differently (ESC+CR/LF, kitty CSI-u, xterm modifyOtherKeys); IsAltEnter
+    // recognises them all.
+    if (IsAltEnter(event))
     {
         input_->OnEvent(::ftxui::Event::Character("\n"));
         return true;

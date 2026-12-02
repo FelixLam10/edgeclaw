@@ -344,7 +344,7 @@ static void prepare_home(void)
 static void start_app(void)
 {
     /* setup=false: config.json exists, so this is the normal startup path. */
-    g_app = edc_app_new(false, /*sandbox_override=*/-1);
+    g_app = edc_app_new(false, /*sandbox_override=*/-1, /*memo_extract_override=*/-1, /*mcp_override=*/-1);
 }
 
 static void teardown(void)

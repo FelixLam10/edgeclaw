@@ -194,11 +194,24 @@ struct edc_config
      * edc_service.h). Defaults to on; config.json's top-level key `services_enabled`
      * may turn it off (then the timer never arms; manual pumps still work). */
     bool services_enabled;
+    /* Automatic session-memo extraction: an idle group's unfolded history is summarized
+     * into session memory by a background system task (L1 EXTRACT_SUMMARY -> L2 CURATE).
+     * DEFAULT OFF -- tasks can write memo entries themselves via `memory_write`, so the
+     * automatic extraction is no longer a requirement. config.json's top-level key
+     * `memo_extract` (true) opts in persistently; the per-run CLI flags `--memo-extract`
+     * / `--no-memo-extract` override it for one launch without persisting. Note this only
+     * gates the AUTOMATIC path (`edc_session_memory_extract_try`); manual `/session memo`
+     * and fold-chained curation are unaffected. */
+    bool memo_extract;
     /* Ask GitHub once per launch whether a newer release exists. Defaults to on; config.json's
      * top-level key `update_check` turns it off, which means no network at all rather than a
      * quieter check. Separate from `services_enabled`: that is the master switch for every
      * background timer, this is the one check that talks to the internet. */
     bool update_check;
+    /* MCP client master switch. Defaults on; config.json's top-level `mcp.enabled` (bool,
+     * false) turns it off persistently, and CLI `--no-mcp` overrides it for one run. When off,
+     * the registry never starts and ~/.edgeclaw/mcp.json is not read at all. */
+    bool mcp_enabled;
     /* Offer pre-releases as well. Default false: a stable build should not be walked onto a
      * release candidate. config.json's top-level key `update_channel` ("stable" / "pre"). */
     bool update_allow_pre;

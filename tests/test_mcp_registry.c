@@ -1,0 +1,255 @@
+/* test_mcp_registry: end-to-end wiring of a user-level mcp.json -> registry -> toolbox.
+ * A python stdio MCP server advertises one tool; the test asserts the tool lands in the toolbox
+ * with the mcp__ prefix and that calling it through edc_toolbox_exec returns the server result. */
+
+#include "edc_mcp_registry.h"
+#include "edc_toolbox.h"
+#include "edc_tools.h"
+#include "edc_config.h"
+#include "edc_init_env.h"
+#include "edc_error.h"
+#include "edc_path.h"
+#include "uv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { fprintf(stderr, "    FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); g_fail++; } \
+    else { printf("    ok: "); printf(__VA_ARGS__); printf("\n"); g_pass++; } \
+} while (0)
+
+static const char *kServer =
+    "import sys,json\n"
+    "for line in sys.stdin:\n"
+    "    line=line.strip()\n"
+    "    if not line: continue\n"
+    "    req=json.loads(line)\n"
+    "    m=req.get('method','')\n"
+    "    i=req.get('id')\n"
+    "    if m=='initialize':\n"
+    "        res={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'fake','version':'1'}}\n"
+    "    elif m=='tools/list':\n"
+    "        long_name='x'*70\n"
+    "        res={'tools':[{'name':'hello','description':'say hello',"
+    "'inputSchema':{'type':'object','properties':{'who':{'type':'string'}},'required':['who']}},"
+    "{'name':long_name,'description':'long','inputSchema':{'type':'object','properties':{}}}]}\n"
+    "    elif m=='tools/call':\n"
+    "        who=(req.get('params',{}).get('arguments') or {}).get('who')\n"
+    "        if who=='crash':\n"
+    "            sys.exit(1)\n"
+    "        if who=='error':\n"
+    "            res={'content':[{'type':'text','text':'boom'}],'isError':True}\n"
+    "        elif who=='delay':\n"
+    "            import time; time.sleep(0.4)\n"
+    "            res={'content':[{'type':'text','text':'late'}],'isError':False}\n"
+    "        else:\n"
+    "            res={'content':[{'type':'text','text':'hello-world'}],'isError':False}\n"
+    "    else:\n"
+    "        continue\n"
+    "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':i,'result':res})+'\\n'); sys.stdout.flush()\n";
+
+static bool seen_call = false;
+static sds got_text = NULL;
+static int got_error = 0;
+static void tool_done(struct edc_toolbox_call_ctx *ctx, sds text, EdcError *err)
+{
+    (void)ctx;
+    seen_call = true;
+    if (text) got_text = sdsdup(text);
+    if (err) got_error++;
+}
+
+int main(void)
+{
+    setbuf(stdout, NULL);
+    printf("test_mcp_registry\n");
+    setenv("EDGECLAW_MASTER_KEY", "0123456789abcdef0123456789abcdef", 1);
+
+    const char *tmp = getenv("TEST_TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char home[512];
+    snprintf(home, sizeof(home), "%s/ec-mcpreg-XXXXXX", tmp);
+    if (!mkdtemp(home)) { perror("mkdtemp"); return 1; }
+    /* registry reads <home>/.edgeclaw/mcp.json; point HOME at our temp dir. */
+    char edcdir[600];
+    snprintf(edcdir, sizeof(edcdir), "%s/.edgeclaw", home);
+    mkdir(edcdir, 0700);
+    char script[600], cfgpath[700];
+    snprintf(script, sizeof(script), "%s/server.py", home);
+    FILE *f = fopen(script, "w"); fputs(kServer, f); fclose(f);
+    snprintf(cfgpath, sizeof(cfgpath), "%s/mcp.json", edcdir);
+    f = fopen(cfgpath, "w");
+    fprintf(f, "{\"mcpServers\":{\"fake\":{\"command\":\"python3\",\"args\":[\"%s\"]},"
+              "\"off\":{\"command\":\"python3\",\"args\":[\"%s\"],\"enabled\":false}}}", script, script);
+    fclose(f);
+    /* Generate a valid config.json via the normal init path. */
+    if (!edc_init_env(edcdir, true))
+    {
+        fprintf(stderr, "edc_init_env failed\n");
+        return 1;
+    }
+    setenv("HOME", home, 1);
+
+    struct edc_config *conf = edc_config_load(edcdir);
+    CHECK(conf != NULL, "config loaded");
+    /* Keep the sandbox ON so this also covers the embedded-helper spawn path: add the temp home
+     * (which holds the python script) to the rw list. A prior bug freed the helper's cmdline
+     * before uv_spawn copied argv; this case is the regression guard for that. */
+    edc_config_add_sandbox_rw(conf, home);
+    if (!conf) return 1;
+
+    uv_loop_t loop;
+    uv_loop_init(&loop);
+    struct edc_toolbox *tb = edc_toolbox_new(conf, NULL, NULL);
+    struct edc_mcp_registry *r = edc_mcp_registry_new(&loop, conf, tb, NULL, NULL);
+    CHECK(r != NULL && edc_mcp_registry_server_count(r) == 1, "one server configured");
+    if (r)
+    {
+        /* Wait for the async handshake + tool registration on the loop. */
+        for (int i = 0; i < 300 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+        {
+            uv_run(&loop, UV_RUN_NOWAIT);
+            uv_sleep(10);
+        }
+        struct edc_tool *tool = edc_toolbox_find(tb, "mcp__fake__hello");
+        CHECK(tool != NULL, "mcp__fake__hello registered in toolbox");
+        /* A >64-char tool name gets a truncated hash-suffixed name. Inspect the toolbox's
+         * schema array (public field) for a name that is shorter than the raw 70-char suffix. */
+        int long_found = 0;
+        for (int si = 0; si < cJSON_GetArraySize(tb->schemas); si++)
+        {
+            cJSON *fn = cJSON_GetObjectItem(cJSON_GetArrayItem(tb->schemas, si), "function");
+            cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+            if (nm && cJSON_IsString(nm) && strncmp(nm->valuestring, "mcp__fake__", 11) == 0 &&
+                strlen(nm->valuestring) < 70)
+                long_found++;
+        }
+        CHECK(long_found >= 2, "long tool registered with a hashed short name (found %d mcp tools)", long_found);
+        if (tool)
+        {
+            CHECK(tool->exposure == EDC_TOOL_EXPOSURE_DEFERRED, "deferred exposure by default");
+            struct edc_toolbox_call_ctx *ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            cJSON *args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "who", "world");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", args, tool_done);
+            cJSON_Delete(args);
+            for (int i = 0; i < 300 && !seen_call; i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(seen_call && got_text && strcmp(got_text, "hello-world") == 0,
+                  "tool call returned server result: '%s'", got_text ? got_text : "(null)");
+            free(ctx);
+            if (got_text) sdsfree(got_text); got_text = NULL;
+
+            /* A tool-level error (isError:true, still a JSON-RPC success) must reach the caller
+             * as an EdcError, not as a successful result. */
+            seen_call = false; got_error = 0;
+            ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "who", "error");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", args, tool_done);
+            cJSON_Delete(args);
+            for (int i = 0; i < 300 && !seen_call; i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(seen_call && got_error == 1 && got_text == NULL, "isError:true surfaced as EdcError");
+            free(ctx);
+            if (got_text) sdsfree(got_text); got_text = NULL;
+
+            /* Task cancellation: abort an in-flight call; its late reply must be ignored. */
+            seen_call = false; got_error = 0;
+            ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "who", "delay");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", args, tool_done);
+            cJSON_Delete(args);
+            CHECK(ctx->tool && ctx->tool->abort != NULL, "MCP tool has an abort hook");
+            if (ctx->tool && ctx->tool->abort)
+                ctx->tool->abort(ctx);
+            uv_sleep(600); /* let the server's delayed reply arrive */
+            for (int i = 0; i < 50; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
+            CHECK(!seen_call, "aborted call's late reply ignored");
+            free(ctx);
+
+            /* Crash the server: who=crash makes it exit. The transport reports a disconnect,
+             * the registry drops its tools and reconnects after backoff, and the tool reappears. */
+            printf("\n-- auto-reconnect after server crash\n");
+            seen_call = false;
+            ctx = edc_toolbox_call_ctx_new(tb, 0, NULL, NULL, NULL);
+            cJSON *crash = cJSON_CreateObject();
+            cJSON_AddStringToObject(crash, "who", "crash");
+            edc_toolbox_exec(ctx, "mcp__fake__hello", crash, tool_done);
+            cJSON_Delete(crash);
+            /* Wait up to 3s for the 1s-backoff reconnect and tool re-registration. */
+            for (int i = 0; i < 300 && edc_mcp_registry_reconnect_count(r) == 0; i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            for (int i = 0; i < 100 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(edc_mcp_registry_reconnect_count(r) >= 1, "registry auto-reconnected (count=%d)",
+                  edc_mcp_registry_reconnect_count(r));
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") != NULL, "tool re-registered after reconnect");
+            free(ctx);
+            if (got_text) sdsfree(got_text);
+
+            /* Manual controls: disable unregisters tools, enable reconnects, reconnect rebuilds.
+             * An unknown name is a no-op (covers the name-miss paths). */
+            printf("\n-- NULL registry guards\n");
+            CHECK(edc_mcp_registry_server_count(NULL) == 0, "NULL server count = 0");
+            CHECK(edc_mcp_registry_reconnect_count(NULL) == 0, "NULL reconnect count = 0");
+            sds empty = edc_mcp_registry_status(NULL);
+            CHECK(empty && sdslen(empty) == 0, "NULL status = empty");
+            sdsfree(empty);
+            edc_mcp_registry_reconnect(NULL, "x");
+            edc_mcp_registry_set_enabled(NULL, "x", false);
+            edc_mcp_registry_free(NULL);
+
+            printf("\n-- manual registry controls\n");
+            edc_mcp_registry_set_enabled(r, "nosuch", false);
+            edc_mcp_registry_reconnect(r, "nosuch");
+            edc_mcp_registry_set_enabled(r, "fake", false);
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") == NULL, "disable unregisters the tool");
+            edc_mcp_registry_set_enabled(r, "fake", true);
+            for (int i = 0; i < 200 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") != NULL, "enable re-registers the tool");
+            edc_mcp_registry_reconnect(r, "fake");
+            for (int i = 0; i < 200 && !edc_toolbox_find(tb, "mcp__fake__hello"); i++)
+            {
+                uv_run(&loop, UV_RUN_NOWAIT);
+                uv_sleep(10);
+            }
+            CHECK(edc_toolbox_find(tb, "mcp__fake__hello") != NULL, "manual reconnect re-registers the tool");
+            sds status = edc_mcp_registry_status(r);
+            CHECK(status && strstr(status, "fake") != NULL, "status lists the server");
+            sdsfree(status);
+        }
+        edc_mcp_registry_free(r);
+    }
+    edc_toolbox_free(tb);
+    for (int i = 0; i < 30; i++) uv_run(&loop, UV_RUN_NOWAIT);
+    uv_loop_close(&loop);
+    edc_config_free(conf);
+
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", home);
+    system(cmd);
+    printf("\n=== %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

@@ -86,6 +86,13 @@ struct tls_stub
     const char *raw_response_3; /* 3rd and later connections */
     volatile int stopping;
     char first_request[4096]; /* request line captured from the first connection (feed GET) */
+
+    /* Idle-timeout fixture: write raw_response in chunks of |idle_chunk_bytes|, sleeping
+     * |idle_gap_ms| between chunks. With enough chunks the total transfer time exceeds any
+     * total deadline, while no single gap exceeds an idle deadline -- so only a client that
+     * RESETS its timer on each chunk survives. 0 = disabled (normal single-shot write). */
+    size_t idle_chunk_bytes;
+    int idle_gap_ms;
 };
 
 /* Generate a self-signed CA-ish certificate (CN=localhost) and its key at the given paths.
@@ -335,10 +342,19 @@ static void tls_stub_serve(struct tls_stub *s, int client_fd)
          * rather than trusting the first return value. */
         const unsigned char *body = (const unsigned char *)s->raw_response;
         const size_t len = strlen(s->raw_response);
+        const size_t chunk_cap = s->idle_chunk_bytes;
         size_t sent = 0;
         while (sent < len)
         {
-            const int n = mbedtls_ssl_write(&ssl, body + sent, len - sent);
+            /* Idle-timeout fixture: sleep between chunks so the total transfer time exceeds
+             * a total deadline, but no single gap exceeds an idle deadline. Only a client that
+             * resets its timer on every chunk reaches the end. */
+            if (chunk_cap && sent > 0)
+                uv_sleep((unsigned int)s->idle_gap_ms);
+            size_t chunk = len - sent;
+            if (chunk_cap && chunk > chunk_cap)
+                chunk = chunk_cap;
+            const int n = mbedtls_ssl_write(&ssl, body + sent, chunk);
             if (n <= 0)
                 break; /* MBEDTLS_ERR_SSL_WANT_WRITE cannot happen on a blocking socket */
             sent += (size_t)n;

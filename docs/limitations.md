@@ -17,7 +17,6 @@ These are decisions, not backlog items.
 
 | Capability | Why not |
 |---|---|
-| **MCP servers** | Wiring MCP in would break the "single binary, no runtime" story, because `npx`/`uvx`/`docker` servers need a runtime the user must supply. If a user's reason for not trying EdgeClaw is MCP, that is the signal to reopen it — say so in an issue. |
 | **Sub-agents** | Not "missing": EdgeClaw's task graph (fork, dependencies, joins) covers the same ground with a different model. A separate sub-agent concept would be a second answer to a question that already has one. |
 | **Plan mode** | Same: a task tree with explicit states is already the plan, and it is inspectable, unlike a mode. |
 | **Project trust (`/trust`)** | Two-level project resources are **on by default** here. That is a deliberate trade (prompt-injection surface for zero-config convenience), and the "code execution" hole it would gate — packages, MCP server commands — does not exist yet. Revisit if packages land. |
@@ -26,6 +25,26 @@ These are decisions, not backlog items.
 | **Web search / fetch tools** | EdgeClaw has none. Use `exec_shell` with `curl`. |
 
 ## Not shipped yet
+
+### MCP servers (in progress)
+
+MCP client support is being implemented; no release ships it yet. The 2026-10-21 decision to
+defer MCP was reopened: the single-binary promise covers EdgeClaw's own deliverable, not the
+runtime a user chooses for a stdio server they configured themselves. Planned scope is
+**streamable HTTP (including plaintext on loopback) + stdio**, configured only from the
+user-level `~/.edgeclaw/mcp.json`; project-level configuration stays closed until project
+trust (`/trust`) exists. A configured stdio command is a command the user explicitly trusts
+and executes — EdgeClaw bundles and installs no runtime. Code Mode, OAuth, resources/prompts
+and EdgeClaw-as-MCP-server are out of scope for this first pass.
+
+For HTTP servers EdgeClaw opens a long-lived GET `text/event-stream` alongside its POST calls, so
+server-initiated notifications such as `notifications/tools/list_changed` are received and trigger
+an immediate `tools/list` refresh. A periodic `tools/list` refresh (60s) remains as a fallback for
+servers that do not push. The GET stream reconnects with backoff (1s…60s) on its own; a dropped
+stream does not affect POST calls (it only removes push notifications until it reconnects). The
+stream uses a dedicated HTTPS client on its own thread (`edc_https_sse_client`) and shares the
+`Mcp-Session-Id` learned from POST responses. Both transports reconnect automatically after a
+disconnect.
 
 ### Remote devices
 
@@ -86,6 +105,20 @@ Correspondingly, the built-in defaults deny the app's own key material
 and — even though `/etc` stays readable so tools keep working — the system files whose
 permission bits already implied they were off limits (`/etc/shadow`, `/etc/sudoers`,
 `/etc/ssl/private`, the ssh host keys).
+
+#### Spawned processes (MCP stdio servers) need their executable on an allowed path
+
+Landlock grants `EXECUTE` only to paths in the read-only whitelist, and that whitelist is the
+system directories plus **the current HOME, resolved at config load**. An MCP stdio server is
+spawned through the sandbox helper, so its executable and interpreter must sit under one of
+those paths. A `node`/`npx`/`python` installed under the normal HOME works out of the box;
+one installed **outside** the current HOME and the system directories (a custom prefix under
+`/opt`, `/srv`, or a real HOME that was swapped out for an isolated test HOME) fails to start
+with `sh: 1: node: Permission denied` in the log. The fix is to add the executable's directory
+(and any library directories it needs) to `sandbox.ro_paths`, and the server script's directory
+to `sandbox.rw_paths`, via `/sandbox add-ro` / `add-rw` or config.json. This is the whitelist
+doing its job, not a bug: a process must not execute arbitrary paths by default. `/mcp` reports
+a server as failed when it cannot start; the reason is in the log.
 
 ### Folding (long conversations)
 

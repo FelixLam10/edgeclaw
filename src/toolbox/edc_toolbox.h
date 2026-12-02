@@ -55,6 +55,11 @@ extern sds edc_toolbox_spill_output(struct edc_toolbox *tb, const char *tool_nam
                                     const char *content, size_t len);
 
 extern void edc_toolbox_register(struct edc_toolbox *tb, struct edc_tool *tool);
+/* Remove a tool by exact name (frees it and its schema entries). Used when an MCP server goes
+ * away. Returns true if a tool was removed. */
+extern bool edc_toolbox_unregister(struct edc_toolbox *tb, const char *name);
+/* Look up a registered tool by exact name (borrowed). */
+extern struct edc_tool *edc_toolbox_find(struct edc_toolbox *tb, const char *name);
 extern void edc_toolbox_register_defaults(struct edc_toolbox *tb);
 /* The request-shaped schema entry for one tool ({"type":"function","function":{...}}).
  * Exposed because the declaration set is derived elsewhere (edc_toolset); the caller owns

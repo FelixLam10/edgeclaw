@@ -110,6 +110,21 @@ struct edc_https_request
      * (bad request / context overflow) and a 429 (rate limit) looked identical. */
     int status_code;
 
+    /* Optional per-request deadline override, installed by edc_https_request_set_timeout()
+     * from the HS callback. 0 = use the global edc_https_timeout_ms(); a negative value means
+     * "client timer disabled" (the caller measures its own deadline). |idle_deadline| makes the
+     * timer an INACTIVITY deadline: every body chunk restarts it, so a long-lived SSE stream
+     * stays alive as long as bytes keep arriving. Without it the timer stays a total deadline.
+     * Both are zero-initialized by calloc in edc_https_request_new(). */
+    int request_timeout_ms;
+    bool idle_deadline;
+
+    /* Plaintext HTTP (http:// scheme on loopback only). Set in edc_https_request_new().
+     * Skips the TLS handshake entirely: bytes go to/from llhttp directly. Remote http://
+     * targets are refused synchronously in connect() -- plaintext only makes sense for a
+     * local MCP server, never for credentials over a network. */
+    bool plaintext;
+
     sds current_header_field;
     sds current_header_value;
     bool header_in_field;
@@ -401,6 +416,8 @@ static int edc_https_on_headers_complete(llhttp_t *http)
     return 0;
 }
 
+static void edc_https_on_timeout(uv_timer_t *timer);
+
 static int edc_https_on_body(llhttp_t *http, const char *at, size_t length)
 {
     struct edc_https_request *req = EDC_CONTAINER_OF(http, struct edc_https_request, parser);
@@ -409,6 +426,13 @@ static int edc_https_on_body(llhttp_t *http, const char *at, size_t length)
      * parse a redirect page as if it were the resource it asked for. */
     if (req->redirecting)
         return 0;
+
+    /* Idle deadline: a body chunk is activity, so restart the timer from now. uv_timer_again()
+     * only re-arms timers started with a non-zero repeat, so re-arm explicitly with the same
+     * callback and a zero repeat. Only when the caller opted into idle semantics (via
+     * edc_https_request_set_timeout); the default total deadline is never extended. */
+    if (req->idle_deadline && req->request_timeout_ms > 0)
+        uv_timer_start(&req->timer, edc_https_on_timeout, (uint64_t)req->request_timeout_ms, 0);
 
     char *data = malloc(length);
     memcpy(data, at, length);
@@ -460,6 +484,34 @@ static int edc_https_timeout_ms(void)
 
 static void edc_https_on_timeout(uv_timer_t *timer);
 
+/* Plaintext HTTP is allowed only for loopback targets -- local MCP servers. A remote http://
+ * URL would put headers (possibly Authorization) on the wire in the clear, which the redirect
+ * code already refuses for the same reason. Accept the conventional loopback spellings; an
+ * IPv6 literal arrives without brackets from yuarel. */
+static bool edc_https_is_loopback_host(const char *host)
+{
+    if (!host || !*host)
+        return false;
+    if (strcasecmp(host, "localhost") == 0 || strcmp(host, "::1") == 0)
+        return true;
+    return strncmp(host, "127.", 4) == 0; /* 127.0.0.1, 127.0.0.2, ... */
+}
+
+/* True when a http:// URL is acceptable: the scheme is plaintext and the host is loopback.
+ * Used both at connect() time (to refuse remote plaintext synchronously) and in request_new. */
+static bool edc_https_url_is_plaintext_loopback(const char *url)
+{
+    if (!url || strncasecmp(url, "http://", 7) != 0)
+        return false;
+    char *copy = strdup(url);
+    if (!copy)
+        return false;
+    struct yuarel parsed;
+    bool ok = yuarel_parse(&parsed, copy) >= 0 && edc_https_is_loopback_host(parsed.host);
+    free(copy);
+    return ok;
+}
+
 static struct edc_https_request *edc_https_request_new(struct edc_https_client *client, const char *url,
                                                        edc_https_event_fn fn, void *priv, int redirects_left)
 {
@@ -507,6 +559,7 @@ static struct edc_https_request *edc_https_request_new(struct edc_https_client *
         free(req);
         return NULL;
     }
+    req->plaintext = edc_https_url_is_plaintext_loopback(url);
 
     /* yuarel stores the path without a leading '/'. Restore it once, here, so every caller
      * gets a usable request target instead of a fragment it has to know to repair. */
@@ -659,6 +712,14 @@ int edc_https_client_connect(struct edc_https_client *client, const char *url, e
             log_error("edc_https_client: invalid url: %s", url);
             return -1;
         }
+        /* http:// is accepted only for loopback (local MCP servers). A remote plaintext URL
+         * would send headers in the clear; refuse it here so the caller gets a synchronous -1
+         * and keeps ownership of priv, same contract as an invalid URL. */
+        if (strncasecmp(url, "http://", 7) == 0 && !edc_https_url_is_plaintext_loopback(url))
+        {
+            log_error("edc_https_client: plaintext http:// refused for non-loopback host: %s", url);
+            return -1;
+        }
     }
 
     struct edc_work *work = malloc(sizeof(struct edc_work));
@@ -750,8 +811,35 @@ static void edc_https_close_once(uv_handle_t *handle, uv_close_cb close_cb)
         uv_close(handle, close_cb);
 }
 
+static int edc_https_ssl_bio_send(void *ctx, const unsigned char *buf, size_t len);
+
+void edc_https_request_set_timeout(struct edc_https_request *req, int timeout_ms, bool idle)
+{
+    if (!req)
+        return;
+    /* Call from the HS callback on the client's loop thread: the timer was already started at
+     * request creation (with the global deadline), so re-arming it here is safe. */
+    req->request_timeout_ms = timeout_ms;
+    req->idle_deadline = idle;
+    if (timeout_ms <= 0)
+    {
+        /* Disable the client's own deadline; the caller measures its own. */
+        uv_timer_stop(&req->timer);
+    }
+    else
+    {
+        uv_timer_start(&req->timer, edc_https_on_timeout, (uint64_t)timeout_ms, 0);
+    }
+}
+
 int edc_https_request_write(struct edc_https_request *req, const unsigned char *buf, size_t len)
 {
+    if (req && req->plaintext)
+    {
+        /* No TLS layer: hand the bytes straight to the socket write queue (the same lower
+         * layer mbedtls would use through its bio). */
+        return edc_https_ssl_bio_send(req, buf, len);
+    }
     size_t written = 0;
     while (written < len)
     {
@@ -839,7 +927,9 @@ static void edc_https_on_tcp_close(uv_handle_t *handle)
 static void edc_https_on_timeout(uv_timer_t *timer)
 {
     struct edc_https_request *req = (struct edc_https_request *)timer->data;
-    int ms = edc_https_timeout_ms();
+    /* Report the deadline actually in force: a per-request override (possibly idle-based) is
+     * what the caller configured, not the global default. */
+    int ms = req->request_timeout_ms > 0 ? req->request_timeout_ms : edc_https_timeout_ms();
     log_error("edc_https_client: request timed out after %d ms: %s", ms, req->url ? req->url : "(no url)");
 
     sds message = sdscatprintf(sdsnew(NULL), "request timed out after %d ms", ms);
@@ -901,7 +991,10 @@ static void edc_https_client_on_tcp_write(uv_write_t *write_req, int status)
     else
     {
         req->writing = false;
-        edc_https_client_drive_mbedtls(req);
+        /* Plaintext: nothing for mbedtls to drive after a raw socket write. Driving it would
+         * start a TLS handshake on a connection that is carrying clear HTTP. */
+        if (!req->plaintext)
+            edc_https_client_drive_mbedtls(req);
     }
 }
 
@@ -1121,6 +1214,14 @@ void edc_https_client_on_tcp_read(uv_stream_t *stream, ssize_t nread, const uv_b
         {
             free(buf->base);
         }
+        if (req->plaintext)
+        {
+            /* Plaintext: there is no mbedtls close-notify to drain; the socket EOF IS the end
+             * of the response, same signal the TLS path gets from PEER_CLOSE_NOTIFY. */
+            if (!uv_is_closing((uv_handle_t *)req))
+                uv_close((uv_handle_t *)req, edc_https_on_tcp_close);
+            return;
+        }
         edc_https_client_drive_mbedtls(req);
         /* drive_mbedtls() may already have closed the handle (e.g. on
          * MBEDTLS_ERR_SSL_CONN_EOF or PEER_CLOSE_NOTIFY); closing twice is UB. */
@@ -1145,6 +1246,15 @@ void edc_https_client_on_tcp_read(uv_stream_t *stream, ssize_t nread, const uv_b
     }
     else
     {
+        if (req->plaintext)
+        {
+            /* Plaintext: no TLS record layer, so the bytes ARE the HTTP response. Feed them
+             * straight to llhttp; the same MSG/HEADER/CLOSE events reach the caller. */
+            llhttp_execute(&req->parser, buf->base, (size_t)nread);
+            if (buf->base)
+                free(buf->base);
+            return;
+        }
         /* Remember the first bytes of the CONNECTION, before mbedtls consumes them: if the
          * handshake then fails, those bytes are what says why (a plaintext HTTP gateway page is
          * the common case -- see the failure branch in drive_mbedtls_hs). */
@@ -1412,6 +1522,16 @@ static void edc_https_client_on_tcp_connect(uv_connect_t *conn, int status)
     /* A proxy applies and the tunnel is not up yet: the TCP peer is the proxy, so speak
      * CONNECT first. Only after its 200 does mbedtls take the socket, which is the whole point
      * of the tunnel -- the certificate and the Host header still name the target. */
+    /* Plaintext loopback (local MCP server): no TLS handshake. Emit HS so the caller writes
+     * its request headers through edc_https_request_write() exactly as on the TLS path, then
+     * read raw bytes straight into llhttp. */
+    if (req->plaintext)
+    {
+        uv_read_start((uv_stream_t *)req, edc_https_client_alloc_read_buf, edc_https_client_on_tcp_read);
+        req->fn(req, EDC_HTTPS_EVENT_HS, NULL);
+        return;
+    }
+
     if (req->proxy_host && req->proxy_state == 0)
     {
         const int port = req->url_parser.port ? req->url_parser.port : 443;

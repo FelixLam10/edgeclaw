@@ -1477,6 +1477,7 @@ cc_test(
     srcs = ["test_config_onboarded.c", "test_ws.h", "test_fs_util.h"],
     deps = [
         "//src/common:common",
+        "@cjson//:cjson",
     ],
     linkopts = LINK_OPTS,
 )
@@ -1629,6 +1630,157 @@ cc_test(
     ],
     linkopts = LINK_OPTS,
     target_compatible_with = POSIX_ONLY,
+)
+
+# Does ONE edc_https_client serve N simultaneous requests? MCP may have tools/list and
+# several tools/call in flight on one server; this queues 32 requests on one client against a
+# multi-connection loopback TLS stub and asserts every one completes with its own priv intact.
+cc_test(
+    name = "test_https_client_concurrency",
+    srcs = ["test_https_client_concurrency.c", "tls_stub.h"],
+    deps = [
+        "//src/common:common",
+        "@libuv",
+        "@mbedtls//:mbedtls",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
+# Pure MCP JSON-RPC 2.0 protocol layer: frame construction, response/notification parsing,
+# CallToolResult -> text, tools/list extraction, description sanitising, param signature.
+cc_test(
+    name = "test_mcp_jsonrpc",
+    srcs = ["test_mcp_jsonrpc.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "@cjson//:cjson",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
+)
+
+# HTTP transport: replies marshalled back onto the runner loop via uv_async.
+cc_test(
+    name = "test_mcp_transport_http",
+    srcs = ["test_mcp_transport_http.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
+# Shared transport bridge: multi-item queues, NULL/closing guards, teardown with pending items.
+cc_test(
+    name = "test_mcp_transport_bridge",
+    srcs = ["test_mcp_transport_bridge.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+)
+
+# High-concurrency pressure on both HTTPS clients (run under --config=asan).
+cc_test(
+    name = "test_https_stress",
+    srcs = ["test_https_stress.c"],
+    deps = [
+        "//src/common:common",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
+# Isolated stdio spawn-failure scenario (deferred cleanup timers must not interleave).
+cc_test(
+    name = "test_mcp_transport_spawn_fail",
+    srcs = ["test_mcp_transport_spawn_fail.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+)
+
+# Dedicated SSE GET client: long-lived event-stream parsing and session-id propagation.
+cc_test(
+    name = "test_https_sse_client",
+    srcs = ["test_https_sse_client.c"],
+    deps = [
+        "//src/common:common",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
+# Registry end-to-end: mcp.json -> toolbox tool registration and tool call via a stdio server.
+cc_test(
+    name = "test_mcp_registry",
+    srcs = ["test_mcp_registry.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
+# MCP client state machine: handshake, tools/list pagination, tools/call via a fake transport.
+cc_test(
+    name = "test_mcp_client",
+    srcs = ["test_mcp_client.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+)
+
+# stdio transport: NDJSON exchange with a spawned server, replies on the runner loop.
+cc_test(
+    name = "test_mcp_transport_stdio",
+    srcs = ["test_mcp_transport_stdio.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+    target_compatible_with = POSIX_ONLY,
+)
+
+# User-level mcp.json parsing: HTTP/stdio entries, $VAR expansion, validation.
+cc_test(
+    name = "test_mcp_config",
+    srcs = ["test_mcp_config.c", "test_fs_util.h"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "//src/common:common",
+        "@cjson//:cjson",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
 )
 
 # ── TUI 测试（原 src/tui/test_*.cpp，2026-09-15 归拢到 tests/）──────────
@@ -2159,6 +2311,19 @@ cc_test(
     linkopts = LINK_OPTS,
     target_compatible_with = POSIX_ONLY,
 )
+cc_test(
+    name = "test_commands_mcp",
+    srcs = ["test_commands_mcp.c", "test_ws.h", "test_fs_util.h"],
+    deps = [
+        "//src/common:common",
+        "//src/kernel:kernel",
+        "//src/shell:shell",
+        "//src/toolbox:toolbox",
+        "@sds//:sds",
+    ],
+    linkopts = LINK_OPTS,
+)
+
 cc_test(
     name = "test_commands_reload",
     srcs = ["test_commands_reload.c", "test_ws.h", "test_fs_util.h"],

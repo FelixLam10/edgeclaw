@@ -68,6 +68,10 @@ struct edc_tool
     /* Behavioural notes that belong to no JSON schema field (output caps, ".gitignore"
      * semantics, "device_* runs remotely"). One per line; NULL = none. */
     sds guidelines;
+    /* When non-NULL, the tool's parameter schema is this raw JSON Schema object (owned), used
+     * verbatim by edc_tool_to_schema instead of the narrow edc_param_types. MCP tools keep their
+     * full inputSchema here; deep validation is left to the server. */
+    cJSON *raw_schema;
     /* Which kinds of task may declare this tool (bitmask of EDC_TOOL_SCOPE_*). Defaults to
      * NORMAL so a tool registered without a setter behaves exactly as before. This is the
      * DECLARATION bitmask, not a permission gate: the execution-side check lives in
@@ -99,6 +103,8 @@ extern void edc_tool_free(struct edc_tool *tool);
 extern void edc_tool_set_snippet(struct edc_tool *tool, const char *snippet);
 /* Add newline-separated behavioural notes that no JSON schema field can carry. */
 extern void edc_tool_set_guidelines(struct edc_tool *tool, const char *lines);
+/* Install a raw JSON Schema as the parameter schema (takes ownership). */
+extern void edc_tool_set_raw_schema(struct edc_tool *tool, cJSON *schema);
 /* Which task kinds may declare this tool (bitmask of EDC_TOOL_SCOPE_*). */
 extern void edc_tool_set_scope(struct edc_tool *tool, uint32_t scope);
 /* How the model sees this tool (EDC_TOOL_EXPOSURE_*). DIRECT is the default. */

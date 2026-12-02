@@ -59,6 +59,7 @@ cc_library(
         "//src/common:utlist_fix",
         "//src/kernel:kernel",
         "//src/sandbox:sandbox",
+        "//src/toolbox:toolbox",
         "//src/shell:shell_parse",
         "@log.c//:log.c",
         "@sds//:sds",

@@ -8,10 +8,11 @@
 namespace edc::port
 {
 
-AppFacade::AppFacade(int sandbox_override, IUiDispatcher *dispatcher, IChannelSink *sink)
+AppFacade::AppFacade(int sandbox_override, int memo_extract_override, int mcp_override,
+                     IUiDispatcher *dispatcher, IChannelSink *sink)
     : dispatcher_(dispatcher), sink_(sink)
 {
-    app_ = edc_app_new(false, sandbox_override);
+    app_ = edc_app_new(false, sandbox_override, memo_extract_override, mcp_override);
     // Register the C callback only when the app started; an app that failed to
     // start leaves Ready() false and every method below is a safe no-op.
     if (app_)

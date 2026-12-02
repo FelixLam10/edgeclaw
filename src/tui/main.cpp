@@ -53,6 +53,40 @@ int ParseSandboxFlag(int argc, char **argv)
     return sandbox_override;
 }
 
+// Parse the automatic session-memo extraction flag into a per-run override: -1 = keep the
+// persisted config.json value (which defaults to off), 0 = force off, 1 = force on.
+// `--memo-extract` turns it on; `--no-memo-extract` turns it off. Like the sandbox flag this
+// is never persisted -- it only affects this launch.
+int ParseMemoExtractFlag(int argc, char **argv)
+{
+    int override = -1;
+    for (int i = 1; i < argc; i++)
+    {
+        const std::string arg = argv[i];
+        if (arg == "--memo-extract")
+            override = 1;
+        else if (arg == "--no-memo-extract")
+            override = 0;
+    }
+    return override;
+}
+
+// Parse the MCP master switch override: -1 = keep config.json mcp.enabled,
+// 0 = --no-mcp (force off), 1 = --mcp (force on). Per-run only, never persisted.
+int ParseMcpFlag(int argc, char **argv)
+{
+    int override = -1;
+    for (int i = 1; i < argc; i++)
+    {
+        const std::string arg = argv[i];
+        if (arg == "--no-mcp")
+            override = 0;
+        else if (arg == "--mcp")
+            override = 1;
+    }
+    return override;
+}
+
 // ftxui treats SIGINT/SIGTERM as a *deferred* exit: its handler only records the
 // signal, the loop quits normally, and ~Loop re-raises it. With the default
 // disposition that raise() kills the process from inside screen.Loop(), so Loop()
@@ -145,6 +179,8 @@ int main(int argc, char **argv)
 #endif
 
     const int sandbox_override = ParseSandboxFlag(argc, argv);
+    const int memo_extract_override = ParseMemoExtractFlag(argc, argv);
+    const int mcp_override = ParseMcpFlag(argc, argv);
 
     edc_log_init();
 
@@ -167,7 +203,7 @@ int main(int argc, char **argv)
         // (~TUIWindow -> edc_app_free stops the actor threads and closes handles),
         // only after which are the log and default loop safe to close.
         auto screen = ScreenInteractive::Fullscreen();
-        auto window = std::make_shared<edc::TUIWindow>(sandbox_override);
+        auto window = std::make_shared<edc::TUIWindow>(sandbox_override, memo_extract_override, mcp_override);
 
         if (!window->Ready())
         {

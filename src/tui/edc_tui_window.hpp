@@ -65,9 +65,12 @@ class TUIWindow : public ::ftxui::ComponentBase, public control::IChannelHost, p
 {
   public:
     // |sandbox_override| mirrors --sandbox/--no-sandbox: -1 keeps the persisted
-    // config.json value, 0 forces off, 1 forces on (per-run only). |terminal|
-    // supplies the width the footer trims against (nullptr = the real terminal).
-    explicit TUIWindow(int sandbox_override = -1, std::shared_ptr<const port::ITerminalInfo> terminal = nullptr);
+    // config.json value, 0 forces off, 1 forces on (per-run only).
+    // |memo_extract_override| mirrors --memo-extract/--no-memo-extract with the same
+    // tri-state meaning (config.json default is off). |mcp_override| mirrors --mcp/--no-mcp.
+    // |terminal| supplies the width the footer trims against (nullptr = the real terminal).
+    explicit TUIWindow(int sandbox_override = -1, int memo_extract_override = -1, int mcp_override = -1,
+                       std::shared_ptr<const port::ITerminalInfo> terminal = nullptr);
     virtual ~TUIWindow();
 
     TUIWindow(const TUIWindow &) = delete;

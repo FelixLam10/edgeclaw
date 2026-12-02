@@ -17,6 +17,7 @@
 #include "edc_group_fold.h"
 #include "edc_local_shell.h"
 #include "edc_prompts.h"
+#include "edc_mcp_registry.h"
 #include "edc_resources.h"
 #include "edc_skills.h"
 #include "edc_state_store.h"
@@ -435,6 +436,7 @@ static const struct edc_cmd_doc k_cmd_families[] = {
     {"General", "/skill", "list and run skills", NULL},
     {"General", "/reload", "re-read resources, rebuild the system prompt", NULL},
     {"General", "/sandbox", "the filesystem sandbox (on/off, ro/rw/deny paths)", NULL},
+    {"General", "/mcp", "show MCP servers (reconnect/disable/enable <name>)", NULL},
     {"General", "/shell", "the shell-like input syntax: sigils + operators (on/off)",
      "The switch owns the sigils `+<desc>` (open a new group) and `!<cmd>` (run a local shell command), and "
      "the operators `|` `;` `&` `>` `>>` `2>`. ON by default: they are this product's own idiom, and "
@@ -4312,6 +4314,51 @@ static void cs_list_append(const char *name, void *ud)
     ctx->first = false;
 }
 
+/* `/mcp`: list connected servers, or reconnect/disable/enable one. */
+static bool edc_commands_handle_mcp(struct edc_config *cfg, struct edc_session_manager *sm,
+                                    struct edc_scheduler *sched, struct edc_reply_to to,
+                                    struct edc_channel_message *message, const struct edc_ast_cmd *cmd)
+{
+    (void)cfg; (void)sm; (void)sched; (void)message;
+    struct edc_mcp_registry *r = edc_mcp_registry_global();
+    const char *sub = cmd->argc > 0 ? cmd->argv[0] : "";
+    const char *name = cmd->argc > 1 ? cmd->argv[1] : NULL;
+
+    if (*sub == '\0' || strcmp(sub, "list") == 0)
+    {
+        sds status = edc_mcp_registry_status(r);
+        sds reply = sdscatprintf(sdsempty(), "## MCP servers\n\n%s%s",
+                                 sdslen(status) > 0 ? status : "  (no servers configured)\n",
+                                 "Commands: /mcp reconnect <name> | /mcp disable <name> | /mcp enable <name>\n");
+        edc_commands_reply(to, reply);
+        sdsfree(reply);
+        sdsfree(status);
+        return true;
+    }
+    if (!r || !name)
+    {
+        edc_commands_reply(to, "**/mcp**: `reconnect`, `disable` and `enable` need a server name.");
+        return true;
+    }
+    if (strcmp(sub, "reconnect") == 0)
+        edc_mcp_registry_reconnect(r, name);
+    else if (strcmp(sub, "disable") == 0)
+        edc_mcp_registry_set_enabled(r, name, false);
+    else if (strcmp(sub, "enable") == 0)
+        edc_mcp_registry_set_enabled(r, name, true);
+    else
+    {
+        sds reply = sdscatprintf(sdsempty(), "**Unknown /mcp subcommand** `%s`.", sub);
+        edc_commands_reply(to, reply);
+        sdsfree(reply);
+        return true;
+    }
+    sds reply = sdscatprintf(sdsempty(), "MCP server `%s`: %s.", name, sub);
+    edc_commands_reply(to, reply);
+    sdsfree(reply);
+    return true;
+}
+
 static bool edc_commands_handle_theme(struct edc_config *cfg, struct edc_session_manager *sm,
                                       struct edc_scheduler *sched, struct edc_reply_to to,
                                       struct edc_channel_message *message, const struct edc_ast_cmd *cmd)
@@ -4444,6 +4491,7 @@ struct edc_cmd_entry
 };
 
 static const struct edc_cmd_entry k_commands[] = {
+    {"mcp", false, edc_commands_handle_mcp},
     {"prompt", false, edc_commands_handle_prompt},
     {"skill", false, edc_commands_handle_skill},
     {"reload", true, edc_commands_handle_reload},

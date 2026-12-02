@@ -78,6 +78,9 @@ static struct edc_config *make_config(void)
 {
     struct edc_config *cfg = g_new0(struct edc_config, 1);
     cfg->workspace = sdsnew(edc_test_workspace());
+    /* Automatic extraction is opt-in now (default off): this whole file exercises the
+     * extract path, so enable it explicitly in the shared config. */
+    cfg->memo_extract = true;
     return cfg;
 }
 
@@ -848,6 +851,45 @@ static void test_idle_window_is_1800s(void)
 }
 
 /* ══════════════════════════════════════════════════════════════
+ *  Test: automatic extraction is opt-in (default off)
+ *  ══════════════════════════════════════════════════════════════ */
+
+static void test_extract_is_opt_in(void)
+{
+    TEST("opt-in: memo_extract=false starts no round even when a group is due; true does");
+
+    struct edc_config *cfg = make_config(); /* memo_extract=true via the helper */
+    struct edc_session *session = edc_session_new(cfg, edc_test_session_id("sess-optin"), "OptIn");
+    struct edc_scheduler *sched = edc_scheduler_new(cfg);
+    install_resolver(sched, session);
+    struct edc_task_group *group = make_finished_user_group(session, "g1", "some work", OLD_TS, 2);
+    time_t now = time(NULL);
+
+    /* The group is genuinely due with extraction enabled. */
+    CHECK(edc_session_memory_extract_due(group, cfg, now), "group is due with extraction enabled");
+
+    /* Flip the switch off: the automatic path must not start anything, even though the
+     * group is idle and has material. This is the new default for real configs. */
+    cfg->memo_extract = false;
+    struct edc_session *out = NULL;
+    CHECK(!edc_session_memory_extract_try(sched, sched->sessions, cfg, &out),
+          "memo_extract=false => no automatic round started");
+    CHECK(out == NULL, "no session reported when the mechanism is off");
+    CHECK(find_extract_task(session) == NULL, "no extract-summary task was spawned while off");
+
+    /* Turn it back on: the same group now starts a round. */
+    cfg->memo_extract = true;
+    CHECK(edc_session_memory_extract_try(sched, sched->sessions, cfg, &out),
+          "memo_extract=true => the round starts");
+    CHECK(out == session, "the owning session is reported when on");
+    CHECK(find_extract_task(session) != NULL, "the extract-summary task is spawned when on");
+
+    edc_scheduler_free(sched);
+    edc_session_free(session);
+    edc_config_free(cfg);
+}
+
+/* ══════════════════════════════════════════════════════════════
  *  main
  *  ══════════════════════════════════════════════════════════════ */
 
@@ -868,6 +910,7 @@ int main(void)
     test_extract_budget_is_independent();
     test_extract_budget_helpers();
     test_idle_window_is_1800s();
+    test_extract_is_opt_in();
 
     log_info("  ====== %d passed, %d failed ======", test_passed, test_failed);
     return test_failed ? 1 : 0;

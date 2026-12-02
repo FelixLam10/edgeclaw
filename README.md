@@ -25,7 +25,8 @@ binaries run without Node.js, Python, or a separate application runtime.
 
 [Quick start](#quick-start) · [Try a workflow](#try-a-workflow) ·
 [Installation options](#installation-options) · [Commands](#commands) ·
-[Colorschemes](#colorschemes) · [Limitations](docs/limitations.md) · [Contributing](CONTRIBUTING.md)
+[MCP servers](docs/mcp.zh.md) · [Colorschemes](#colorschemes) ·
+[Limitations](docs/limitations.md) · [Contributing](CONTRIBUTING.md)
 
 ## What you get
 
@@ -40,6 +41,9 @@ binaries run without Node.js, Python, or a separate application runtime.
   searchable session memory.
 - **Reusable prompts and skills.** Run templates with `/prompt` and `/skill`. Resource
   directories include `.edgeclaw`, `.claude`, `.agents`, `.opencode` and `.pi`.
+- **MCP servers.** Add tools from Streamable HTTP or stdio MCP servers in the user-level
+  `~/.edgeclaw/mcp.json`; tools appear as `mcp__<server>__<tool>`. Managed with `/mcp`.
+  See [MCP servers](docs/mcp.zh.md) for setup and the sandbox path requirements.
 - **Visible access controls.** Inspect writable, read-only and denied paths with
   `/sandbox list`. Enforcement and platform differences are documented in
   [Limitations](docs/limitations.md#the-sandbox).

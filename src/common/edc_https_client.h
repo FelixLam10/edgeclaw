@@ -2,6 +2,7 @@
 #define __EDC_HTTPS_CLIENT_H__
 
 #include <stddef.h>
+#include <stdbool.h>
 
 #define EDC_HTTPS_EVENT_HS 0
 #define EDC_HTTPS_EVENT_HEADER 1
@@ -45,6 +46,14 @@ extern void *edc_https_request_get_priv(struct edc_https_request *req);
  */
 extern int edc_https_request_get_status(struct edc_https_request *req);
 extern int edc_https_request_write(struct edc_https_request *req, const unsigned char *buf, size_t len);
+
+/**
+ * Override this request's deadline. Call from the HS callback (request exists, timer already
+ * started). timeout_ms <= 0 disables the client timer; with idle=true each body chunk restarts
+ * the timeout, so an idle SSE stream stays alive as long as data arrives. Not calling this keeps
+ * the global total-deadline behaviour, so existing callers are unaffected.
+ */
+extern void edc_https_request_set_timeout(struct edc_https_request *req, int timeout_ms, bool idle);
 
 /* Test seam: name of an IPv6 address to prepend to every DNS result, so a test can force the
  * "IPv6 first, unreachable, fall back to IPv4" address walk deterministically. Production
