@@ -119,6 +119,24 @@ int fake_release_start_silent(char *url_out, size_t url_cap, char *cert_out, siz
     return start_serving(NULL, url_out, url_cap, cert_out, cert_cap, false);
 }
 
+int fake_release_start_no_response(char *url_out, size_t url_cap, char *cert_out, size_t cert_cap)
+{
+    if (!url_out || url_cap == 0 || !cert_out || cert_cap == 0)
+        return -1;
+    /* A NULL response is silent/hold-open mode (for a timeout), so pass a non-NULL response
+     * and let the stub close right after the handshake: a clean end with no HTTP bytes. The
+     * updater retries no-answer failures up to three times, so keep serving connections --
+     * otherwise the retries would hang on an unserved socket and time out instead. */
+    const int rc = start_serving("", url_out, url_cap, cert_out, cert_cap, false);
+    if (rc == 0)
+    {
+        g_stub.close_after_handshake = true;
+        g_stub.multi = true;
+        g_stub.max_requests = 12;
+    }
+    return rc;
+}
+
 int fake_release_start_newer(const char *tag, char *url_out, size_t url_cap, char *cert_out, size_t cert_cap)
 {
     /* The check now reads an Atom feed and HEAD-probes the archive. Serve a feed naming |tag|

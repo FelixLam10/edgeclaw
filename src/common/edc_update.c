@@ -115,7 +115,9 @@ struct update_state
     uv_mutex_t m;
     uv_cond_t c;
     int done;
-    int status;  /* the status line, 0 when none arrived */
+    int status;  /* the last status line seen, 0 when none arrived */
+    int first_status; /* the FIRST status line seen -- the authoritative host's own answer,
+                       * before any redirect hop (whose CDN can be flaky) */
     int err;     /* an ERROR event fired (DNS/TLS/timeout) */
     sds body;    /* accumulated response body */
     size_t max;  /* stop accumulating past this */
@@ -151,9 +153,13 @@ static void update_on_event(struct edc_https_request *req, int ev, void *data)
         sdsfree(hdr);
         break;
     }
-    case EDC_HTTPS_EVENT_HEADER:
-        st->status = edc_https_request_get_status(req);
+    case EDC_HTTPS_EVENT_HEADER: {
+        const int s = edc_https_request_get_status(req);
+        if (s > 0 && st->first_status == 0)
+            st->first_status = s;
+        st->status = s;
         break;
+    }
     case EDC_HTTPS_EVENT_MSG: {
         /* data is a uv_buf_t* owned by the caller -- it must be freed here either way. */
         uv_buf_t *buf = data;
@@ -336,13 +342,32 @@ static bool tag_channel_ok(const char *tag, bool allow_pre)
     return allow_pre || strchr(tag, '-') == NULL;
 }
 
+/* How many times a no-answer failure is retried before giving up.
+ *
+ * Measured on the release feed through a transparent gateway: roughly 1 request in 30 came
+ * back as a completed connection carrying NO HTTP status line (the gateway accepts the TCP
+ * and TLS connection, then closes without answering). curl was 30/30 over the same interval,
+ * so this is a transient on the path, not a broken client or a dead endpoint. Retrying the
+ * same GET/HEAD a couple of times turns that flake into a normal answer. Only no-answer
+ * failures are retried: a real 404/403/500 or a malformed body will not change on a second
+ * request, and a deterministic failure in a test must stay one request. */
+#define EDC_UPDATE_FETCH_ATTEMPTS 3
+
 /* One fetch, parameterised by method ("GET" for the feed, "HEAD" for an asset probe).
  *
  * Fills |out_status| with the final status line and, for GET, accumulates the body into
  * |out_body|. Returns one of the connection-level outcomes; a non-200 status is NOT an error
- * here -- the caller decides what a 404 or a 302 means for that particular request. */
+ * here -- the caller decides what a 404 or a 302 means for that particular request.
+ *
+ * A CLOSE with no status line and no ERROR event is NOT EDC_UPDATE_OK. The HTTPS client treats
+ * a clean peer close (close_notify) as the normal end of a response, so it cannot distinguish
+ * "the peer finished answering" from "the peer never answered". Reporting OK with status 0
+ * let the caller call that a 404 (no archive for this platform, so up to date) or print
+ * "the connection closed before answering" with an empty status -- both wrong: nothing was
+ * determined. Such a response is a TRANSPORT failure, distinct from an answered non-200. */
 static edc_update_outcome fetch_once(struct edc_https_client *client, const char *url, const char *method,
-                                     sds *out_body, size_t max_bytes, int timeout_ms, int *out_status)
+                                     sds *out_body, size_t max_bytes, int timeout_ms, int *out_status,
+                                     int *out_first_status)
 {
     struct update_state st;
     memset(&st, 0, sizeof(st));
@@ -362,15 +387,20 @@ static edc_update_outcome fetch_once(struct edc_https_client *client, const char
                 break;
         }
         const int done = st.done, status = st.status, err = st.err, over = st.over;
+        const int first_status = st.first_status;
         uv_mutex_unlock(&st.m);
 
         *out_status = done ? status : 0;
+        if (out_first_status)
+            *out_first_status = done ? first_status : 0;
         if (!done)
             result = EDC_UPDATE_TIMEOUT;
         else if (err)
             result = EDC_UPDATE_CONNECT_FAILED;
         else if (over)
             result = EDC_UPDATE_BODY_TOO_LARGE;
+        else if (status == 0)
+            result = EDC_UPDATE_NO_RESPONSE; /* clean close, but nothing was answered */
         else
             result = EDC_UPDATE_OK; /* status classification is the caller's job */
     }
@@ -412,10 +442,20 @@ bool edc_update_check_ex(const char *cacert_path, const char *api_url, const cha
     if (diag)
         diag->outcome = EDC_UPDATE_CONNECT_FAILED;
 
-    /* 1. Fetch the Atom feed (one GET on github.com, zero API quota). */
+    /* 1. Fetch the Atom feed (one GET on github.com, zero API quota). A gateway that accepts
+     * the connection and then closes without answering is transient -- measured at about 1 in
+     * 30 on this very endpoint while curl succeeded every time -- so retry the no-answer
+     * outcomes before concluding anything. `fetch_once` starts a fresh request each call; the
+     * client owns a queue, so sequential requests on it are safe. */
     int status = 0;
     sds feed = NULL;
-    const edc_update_outcome fetch_result = fetch_once(client, api_url, "GET", &feed, max_bytes, timeout_ms, &status);
+    edc_update_outcome fetch_result = EDC_UPDATE_CONNECT_FAILED;
+    for (int attempt = 0; attempt < EDC_UPDATE_FETCH_ATTEMPTS; attempt++)
+    {
+        fetch_result = fetch_once(client, api_url, "GET", &feed, max_bytes, timeout_ms, &status, NULL);
+        if (fetch_result != EDC_UPDATE_TIMEOUT && fetch_result != EDC_UPDATE_NO_RESPONSE)
+            break;
+    }
     if (diag && fetch_result == EDC_UPDATE_OK)
         diag->http_status = status;
 
@@ -478,15 +518,46 @@ bool edc_update_check_ex(const char *cacert_path, const char *api_url, const cha
             else
                 download_base = sdscatprintf(sdsnew(api_url), "/download"); /* generic stub path */
 
+            /* A no-answer on a probe is NOT evidence that the archive is missing -- that is
+             * precisely the mistake that made a flaky gateway report "up to date". Retry it,
+             * and remember that the round was incomplete if it never answered: such a check
+             * determined nothing and must never be reported as a clean "up to date".
+             *
+             * Existence is decided from the FIRST status line, the answer github.com itself
+             * gave before any redirect. GitHub replies 302 (to the release-assets CDN) when
+             * the archive EXISTS and 404 when it does not. The client follows that redirect,
+             * but the CDN hop is a separate host on a separate, flaky path -- measured here it
+             * intermittently answered 618 or closed with no response. Treating the FINAL status
+             * as authoritative made an existing v0.1.23 look like "no archive for this
+             * platform", i.e. a confident but false "up to date". 200 (a stub answering the
+             * probe directly) and 302 both mean the asset is there; only a real 404 from the
+             * originating host means it is absent. */
+            bool probe_failed = false;
             for (size_t i = 0; i < ordered_n && !ok; i++)
             {
                 sds asset = asset_name(ordered[i]);
                 sds probe_url = sdscatprintf(sdsempty(), "%s/%s/%s", download_base, ordered[i], asset);
-                int probe_status = 0;
-                const edc_update_outcome pr =
-                    fetch_once(client, probe_url, "HEAD", NULL, max_bytes, timeout_ms, &probe_status);
+                int probe_status = 0, probe_first = 0;
+                edc_update_outcome pr = EDC_UPDATE_CONNECT_FAILED;
+                for (int attempt = 0; attempt < EDC_UPDATE_FETCH_ATTEMPTS; attempt++)
+                {
+                    pr = fetch_once(client, probe_url, "HEAD", NULL, max_bytes, timeout_ms, &probe_status,
+                                    &probe_first);
+                    /* A 302/200 from the origin already answers the existence question, so a
+                     * failed CDN hop after it needs no retry. Otherwise retry only failures
+                     * that a second attempt could plausibly fix. */
+                    if (probe_first == 200 || probe_first == 302 ||
+                        (pr != EDC_UPDATE_TIMEOUT && pr != EDC_UPDATE_NO_RESPONSE))
+                        break;
+                }
                 sdsfree(probe_url);
-                if (pr == EDC_UPDATE_OK && probe_status == 200)
+                /* github.com's own answer is authoritative: 200 (a stub, or GitHub serving
+                 * the asset directly) and 302 (redirect to the CDN, i.e. the archive exists)
+                 * both prove presence, EVEN IF the later CDN hop failed or never answered --
+                 * the whole point of using first_status. A 404 from GitHub means genuinely
+                 * absent; anything else is inconclusive and marks the round incomplete. */
+                const bool asset_exists = probe_first == 200 || probe_first == 302;
+                if (asset_exists)
                 {
                     if (out_tag)
                         *out_tag = sdsdup(ordered[i]);
@@ -498,13 +569,22 @@ bool edc_update_check_ex(const char *cacert_path, const char *api_url, const cha
                 }
                 else
                 {
+                    if (pr != EDC_UPDATE_OK && !probe_failed)
+                        probe_failed = true;
                     sdsfree(asset);
                 }
             }
             sdsfree(download_base);
 
             if (diag)
-                diag->outcome = ok ? EDC_UPDATE_OK : EDC_UPDATE_UP_TO_DATE;
+            {
+                if (ok)
+                    diag->outcome = EDC_UPDATE_OK;
+                else if (probe_failed)
+                    diag->outcome = EDC_UPDATE_NO_RESPONSE; /* an unprobed candidate, not "up to date" */
+                else
+                    diag->outcome = EDC_UPDATE_UP_TO_DATE;
+            }
 
             /* |ordered| owns the tags it took; the rest stayed in |tags|. Free both, once. */
             for (size_t i = 0; ordered && ordered[i]; i++)
@@ -563,6 +643,7 @@ static const char *const k_outcome_names[] = {
     [EDC_UPDATE_BAD_ARG] = "bad argument",
     [EDC_UPDATE_CONNECT_FAILED] = "could not connect",
     [EDC_UPDATE_TIMEOUT] = "timed out",
+    [EDC_UPDATE_NO_RESPONSE] = "no response before the peer closed",
     [EDC_UPDATE_HTTP_STATUS] = "non-200 status",
     [EDC_UPDATE_BODY_TOO_LARGE] = "response past the cap",
     [EDC_UPDATE_MALFORMED] = "response is not the release list",

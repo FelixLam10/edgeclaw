@@ -80,7 +80,11 @@ int edc_update_check_cli(bool allow_pre, const char *current_override)
             else if (diag.http_status > 0)
                 printf("result    could not check: HTTP %d\n", diag.http_status);
             else
-                printf("result    could not check: the connection closed before answering\n");
+                printf("result    could not check: an HTTP status was expected but none was parsed\n");
+            printf("          (not the same as up to date -- nothing was determined)\n");
+            break;
+        case EDC_UPDATE_NO_RESPONSE:
+            printf("result    could not check: the peer closed the connection without sending an HTTP response\n");
             printf("          (not the same as up to date -- nothing was determined)\n");
             break;
         case EDC_UPDATE_TIMEOUT:

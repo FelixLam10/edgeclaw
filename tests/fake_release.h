@@ -39,6 +39,12 @@ int fake_release_start_status(int status, const char *reason, const char *body, 
  * case needs. */
 int fake_release_start_silent(char *url_out, size_t url_cap, char *cert_out, size_t cert_cap);
 
+/* Same, but completes the handshake and then closes cleanly WITHOUT sending any HTTP bytes
+ * (TLS close_notify, not a timeout or a reset). This is the shape an intercepting gateway
+ * produced intermittently on the release feed, and it must be reported as "no response",
+ * never as "up to date". */
+int fake_release_start_no_response(char *url_out, size_t url_cap, char *cert_out, size_t cert_cap);
+
 /* Same, answering one release named |tag| that carries this platform's asset name. Exists so
  * a C++ caller does not have to build the JSON: including sds.h from C++ does not compile
  * (see the note in edc_app.h), and the asset name has to match edc_update_target() or the
