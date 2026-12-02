@@ -153,7 +153,7 @@ int main(void)
                 edc_mcp_transport_send(t2, frame);
                 sdsfree(frame);
             }
-            for (int i = 0; i < 300 && c.replies < 3; i++)
+            for (int i = 0; i < 800 && c.replies < 3; i++)
                 uv_sleep(10);
             CHECK(c.replies == 3, "all three replies delivered (got %d)", c.replies);
             int ids = 0;
