@@ -59,27 +59,61 @@ struct stdio_impl
     int timeout_ms;
 };
 
-/* Close-callback ledger: each handle we close owes one callback; the last one frees im. */
+/* Deferred cleanup: libuv's uv__finish_close writes to the handle AFTER calling its close_cb,
+ * so a structure embedding the last handle must not be freed inside the callback. Hop through a
+ * heap timer: the close_cb starts it with 0ms, and its callback (a later loop iteration) frees
+ * the impl. The timer itself is freed in its own close callback. */
+struct stdio_cleanup
+{
+    uv_timer_t timer;
+    struct stdio_impl *im;
+};
+
+static void cleanup_timer_closed(uv_handle_t *handle)
+{
+    struct stdio_cleanup *cl = (struct stdio_cleanup *)handle->data;
+    free(cl);
+}
+
+static void cleanup_timer_cb(uv_timer_t *timer)
+{
+    struct stdio_cleanup *cl = (struct stdio_cleanup *)timer->data;
+    struct stdio_impl *im = cl->im;
+    if (im->out_buf) sdsfree(im->out_buf);
+    while (im->write_q)
+    {
+        struct write_node *n = im->write_q;
+        im->write_q = n->next;
+        sdsfree(n->buf);
+        free(n);
+    }
+    while (im->inflight)
+    {
+        struct inflight *n = im->inflight;
+        im->inflight = n->next;
+        free(n);
+    }
+    free(im);
+    cl->im = NULL;
+    uv_close((uv_handle_t *)timer, cleanup_timer_closed);
+}
+
+/* Close-callback ledger: the last handle callback arms the deferred free. */
 static void stdio_handle_closed(uv_handle_t *handle)
 {
     struct stdio_impl *im = (struct stdio_impl *)handle->data;
     if (--im->pending_closes == 0)
     {
-        if (im->out_buf) sdsfree(im->out_buf);
-        while (im->write_q)
+        struct stdio_cleanup *cl = calloc(1, sizeof(*cl));
+        if (!cl)
         {
-            struct write_node *n = im->write_q;
-            im->write_q = n->next;
-            sdsfree(n->buf);
-            free(n);
+            /* Allocation failure at teardown: leak im rather than use freed memory. */
+            return;
         }
-        while (im->inflight)
-        {
-            struct inflight *n = im->inflight;
-            im->inflight = n->next;
-            free(n);
-        }
-        free(im);
+        cl->im = im;
+        cl->timer.data = cl;
+        uv_timer_init(im->transport_loop, &cl->timer);
+        uv_timer_start(&cl->timer, cleanup_timer_cb, 0, 0);
     }
 }
 
@@ -508,7 +542,8 @@ struct edc_mcp_transport *edc_mcp_transport_stdio_new(struct uv_loop_s *loop, co
         log_error("mcp stdio: uv_spawn failed: %s", uv_strerror(rc));
         /* Same lifecycle rule as the normal path: the three pipes are libuv handles embedded
          * in im, so im may only be freed from the last close callback. */
-        im->pending_closes = 3;
+        im->pending_closes = 4; /* uv_spawn initialised proc even on failure */
+        close_handle((uv_handle_t *)&im->proc);
         close_handle((uv_handle_t *)&im->stdin_pipe);
         close_handle((uv_handle_t *)&im->stdout_pipe);
         close_handle((uv_handle_t *)&im->stderr_pipe);
