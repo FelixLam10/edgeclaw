@@ -39,6 +39,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -619,6 +620,13 @@ static void test_request_line(void)
 
 int main(void)
 {
+    /* The TLS stub writes to clients that close early -- the clean-close fixtures make the
+     * client hang up right after the handshake, and a redirect hop can vanish mid-write.
+     * send() on such a socket raises SIGPIPE, which would kill the whole test process and
+     * surface as a bare "Broken pipe" with no CHECK failure (seen on CI under ASan). Every
+     * other test that drives the stub ignores it; do the same here. */
+    signal(SIGPIPE, SIG_IGN);
+
     const char *tmp = getenv("TEST_TMPDIR");
     if (!tmp || !*tmp)
         tmp = getenv("TMPDIR");

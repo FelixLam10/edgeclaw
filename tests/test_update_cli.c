@@ -390,6 +390,28 @@ int main(void)
         else
             printf("    (skipped: cannot start the local server)\n");
 
+        /* The endpoint completes the handshake, then closes WITHOUT sending a status line.
+         * This is the flake that used to print "the connection closed before answering"; it
+         * must now be its own outcome and must not be confused with up to date. */
+        if (fake_release_start_no_response(url, sizeof(url), cert, sizeof(cert)) == 0)
+        {
+            setup_home_with_ca(cert);
+            code = -1;
+            out = run_against_url(url, &code);
+            if (out)
+            {
+                CHECK(strstr(out, "closed the connection without sending an HTTP response") != NULL,
+                      "a clean no-answer is reported as such");
+                CHECK(strstr(out, "result    up to date") == NULL, "and is NOT called up to date");
+                CHECK(strstr(out, "not the same as up to date") != NULL,
+                      "with the explicit caveat that nothing was determined");
+                free(out);
+            }
+            fake_release_stop();
+        }
+        else
+            printf("    (skipped: cannot start the local server)\n");
+
         /* 200 with nothing newer than the version we claim: the "up to date" line. This is the
          * one positive answer the command can give while offering nothing, and it must be
          * distinguishable from every failure above -- that is the whole repair. */
