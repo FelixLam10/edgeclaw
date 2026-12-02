@@ -249,6 +249,26 @@ int main(void)
         edc_mcp_transport_free(t);
     }
 
+    /* A remote http:// URL is refused synchronously by edc_https_client; http_send turns that
+     * into an error reply instead of silently dropping the call. */
+    {
+        struct ctx badc;
+        memset(&badc, 0, sizeof(badc));
+        badc.loop = &loop;
+        struct edc_mcp_transport *bad =
+            edc_mcp_transport_http_new(&loop, NULL, "http://example.invalid/mcp", NULL, 15000,
+                                       on_reply, on_notify, &badc);
+        CHECK(bad != NULL, "transport with remote http URL created");
+        if (bad)
+        {
+            sds f = edc_mcp_jsonrpc_request(50, "tools/call", NULL);
+            edc_mcp_transport_send(bad, f); sdsfree(f);
+            for (int i = 0; i < 100 && badc.replies == 0; i++) uv_sleep(20);
+            CHECK(badc.replies == 1 && badc.got_error == 1, "refused URL produced an error reply");
+            edc_mcp_transport_free(bad);
+        }
+    }
+
     /* Let the runner loop thread drain the async close callback (on_async_close frees t), then
      * stop it via the flag. */
     for (int i = 0; i < 50; i++)

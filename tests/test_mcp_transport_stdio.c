@@ -28,6 +28,8 @@ static const char *kServerScript =
     "    m=req.get('method','')\n"
     "    if m=='malformed':\n"
     "        sys.stdout.write('not json\\n'); sys.stdout.flush(); continue\n"
+    "    if m=='hang':\n"
+    "        time.sleep(5); continue\n"
     "    if m=='rpcmethod':\n"
     "        out=json.dumps({'jsonrpc':'2.0','id':i,'error':{'code':-32601,'message':'nope'}})\n"
     "    elif m=='srvnotify':\n"
@@ -104,6 +106,11 @@ int main(void)
     memset(&c, 0, sizeof(c));
     c.loop = &loop;
     uv_thread_create(&c.runner_tid, runner_thread, &c);
+
+    /* A command that cannot be spawned returns NULL (uv_spawn failure path). */
+    CHECK(edc_mcp_transport_stdio_new(&loop, "/nonexistent/mcp-binary", NULL, NULL, NULL, 1000,
+                                      NULL, on_reply, on_notify, &c) == NULL,
+          "missing command -> transport creation fails");
 
     cJSON *args = cJSON_CreateArray();
     cJSON_AddItemToArray(args, cJSON_CreateString(script));
@@ -182,6 +189,27 @@ int main(void)
             edc_mcp_transport_send(t3, f); sdsfree(f);
             uv_sleep(100); /* malformed line is logged, no reply/notify */
             edc_mcp_transport_free(t3);
+        }
+    }
+
+    /* Request timeout: a server that never replies produces an error reply from the
+     * per-inflight timer, not a hung call. */
+    printf("\n-- request timeout\n");
+    {
+        c.replies = 0; c.got_error = 0;
+        cJSON *args = cJSON_CreateArray();
+        cJSON_AddItemToArray(args, cJSON_CreateString(script));
+        struct edc_mcp_transport *t4 = edc_mcp_transport_stdio_new(&loop, "python3", args, NULL, NULL, 200,
+                                                                   NULL, on_reply, on_notify, &c);
+        cJSON_Delete(args);
+        CHECK(t4 != NULL, "short-timeout transport created");
+        if (t4)
+        {
+            sds f = edc_mcp_jsonrpc_request(31, "hang", NULL);
+            edc_mcp_transport_send(t4, f); sdsfree(f);
+            for (int i = 0; i < 150 && c.replies == 0; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
+            CHECK(c.replies == 1 && c.got_error == 1, "timeout produced an error reply");
+            edc_mcp_transport_free(t4);
         }
     }
 

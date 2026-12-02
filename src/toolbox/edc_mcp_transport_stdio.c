@@ -506,10 +506,12 @@ struct edc_mcp_transport *edc_mcp_transport_stdio_new(struct uv_loop_s *loop, co
     if (rc != 0)
     {
         log_error("mcp stdio: uv_spawn failed: %s", uv_strerror(rc));
-        uv_close((uv_handle_t *)&im->stdin_pipe, NULL);
-        uv_close((uv_handle_t *)&im->stdout_pipe, NULL);
-        uv_close((uv_handle_t *)&im->stderr_pipe, NULL);
-        free(im);
+        /* Same lifecycle rule as the normal path: the three pipes are libuv handles embedded
+         * in im, so im may only be freed from the last close callback. */
+        im->pending_closes = 3;
+        close_handle((uv_handle_t *)&im->stdin_pipe);
+        close_handle((uv_handle_t *)&im->stdout_pipe);
+        close_handle((uv_handle_t *)&im->stderr_pipe);
         edc_mcp_transport_base_free(t);
         return NULL;
     }

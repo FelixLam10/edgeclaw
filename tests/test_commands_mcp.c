@@ -36,6 +36,7 @@ int main(void)
     const char *ws = "/tmp";
     struct edc_config *cfg = calloc(1, sizeof(*cfg));
     cfg->workspace = sdsnew(ws);
+    cfg->mcp_enabled = true; /* registry_new needs this or it short-circuits to NULL */
     struct edc_session_manager *sm = edc_session_manager_new(cfg);
     struct edc_scheduler *sched = edc_scheduler_new(cfg);
 
