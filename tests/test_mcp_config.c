@@ -44,6 +44,13 @@ static void test_missing_file()
     EdcError *error = NULL;
     struct edc_mcp_config *cfg = edc_mcp_config_load(g_dir, &error);
     CHECK(cfg == NULL && error == NULL, "NULL config, no error");
+
+    /* An empty mcpServers object loads as a valid, empty config. */
+    write_mcp("{\"mcpServers\":{}}");
+    cfg = edc_mcp_config_load(g_dir, &error);
+    CHECK(cfg != NULL && cfg->count == 0, "empty mcpServers => valid empty config");
+    if (cfg) edc_mcp_config_free(cfg);
+    remove_mcp();
 }
 
 static void test_expand_env()

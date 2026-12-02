@@ -83,7 +83,8 @@ int main(void)
     FILE *f = fopen(script, "w"); fputs(kServer, f); fclose(f);
     snprintf(cfgpath, sizeof(cfgpath), "%s/mcp.json", edcdir);
     f = fopen(cfgpath, "w");
-    fprintf(f, "{\"mcpServers\":{\"fake\":{\"command\":\"python3\",\"args\":[\"%s\"]}}}", script);
+    fprintf(f, "{\"mcpServers\":{\"fake\":{\"command\":\"python3\",\"args\":[\"%s\"]},"
+              "\"off\":{\"command\":\"python3\",\"args\":[\"%s\"],\"enabled\":false}}}", script, script);
     fclose(f);
     /* Generate a valid config.json via the normal init path. */
     if (!edc_init_env(edcdir, true))
