@@ -85,6 +85,35 @@ static void test_lifecycle_helpers()
           cJSON_GetObjectItem(root, "method") != NULL, "cancelled is a notification: %s", canc);
     cJSON_Delete(root);
     sdsfree(canc);
+
+    /* NULL/empty inputs are handled without crashing (the defensive branches in the
+     * constructors). These are API-contract tests, not a production path. */
+    sds def = edc_mcp_jsonrpc_initialize(1, NULL);
+    root = cJSON_Parse(def);
+    params = root ? cJSON_GetObjectItem(root, "params") : NULL;
+    CHECK(params && cJSON_GetObjectItem(params, "protocolVersion") != NULL, "initialize with NULL version uses default");
+    cJSON_Delete(root); sdsfree(def);
+
+    def = edc_mcp_jsonrpc_request(5, NULL, NULL);
+    root = cJSON_Parse(def);
+    CHECK(root && cJSON_GetObjectItem(root, "method") != NULL, "request with NULL method is safe");
+    cJSON_Delete(root); sdsfree(def);
+
+    def = edc_mcp_jsonrpc_notify(NULL, NULL);
+    root = cJSON_Parse(def);
+    CHECK(root && cJSON_GetObjectItem(root, "method") != NULL, "notify with NULL method is safe");
+    cJSON_Delete(root); sdsfree(def);
+
+    def = edc_mcp_jsonrpc_tools_call(6, NULL, NULL);
+    root = cJSON_Parse(def);
+    params = root ? cJSON_GetObjectItem(root, "params") : NULL;
+    CHECK(params && cJSON_GetObjectItem(params, "name") != NULL, "tools_call with NULL name is safe");
+    cJSON_Delete(root); sdsfree(def);
+
+    def = edc_mcp_jsonrpc_tools_list(7, "");
+    root = cJSON_Parse(def);
+    CHECK(root && !cJSON_GetObjectItem(root, "params"), "empty cursor emits no params");
+    cJSON_Delete(root); sdsfree(def);
 }
 
 static void test_parse_classify()
