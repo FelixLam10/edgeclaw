@@ -60,6 +60,16 @@ typedef struct
     int fd;
 } sse_bio;
 
+/* A peer that closes early must not kill the whole process with SIGPIPE. POSIX send() has
+ * MSG_NOSIGNAL; Winsock never raises SIGPIPE. macOS has SO_NOSIGPIPE (set on the socket). */
+#ifdef _WIN32
+#define SSE_SEND_FLAGS 0
+#elif defined(MSG_NOSIGNAL)
+#define SSE_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SSE_SEND_FLAGS 0
+#endif
+
 static int sse_bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
     sse_bio *b = (sse_bio *)ctx;
@@ -67,9 +77,9 @@ static int sse_bio_send(void *ctx, const unsigned char *buf, size_t len)
     while (sent < len)
     {
 #ifdef _WIN32
-        int n = send(b->fd, (const char *)buf + sent, (int)(len - sent), 0);
+        int n = send(b->fd, (const char *)buf + sent, (int)(len - sent), SSE_SEND_FLAGS);
 #else
-        ssize_t n = send(b->fd, buf + sent, len - sent, 0);
+        ssize_t n = send(b->fd, buf + sent, len - sent, SSE_SEND_FLAGS);
 #endif
         if (n <= 0)
             return MBEDTLS_ERR_SSL_WANT_WRITE;
@@ -150,6 +160,12 @@ static void stream_once(struct edc_https_sse_client *c)
     {
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+        {
+            int set = 1;
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &set, sizeof(set));
+        }
+#endif
         /* Blocking connect with a 5s deadline via SO_SNDTIMEO is not portable; use a simple
          * non-blocking connect + select. */
         connect(fd, ai->ai_addr, (int)ai->ai_addrlen);

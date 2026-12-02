@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,7 +109,16 @@ static void on_sse(void *ctx, int ev, sds data)
 int main(void)
 {
     setbuf(stdout, NULL);
+    signal(SIGPIPE, SIG_IGN); /* the fake server writes to clients that close early */
     printf("test_https_sse_client\n");
+
+    /* URL parsing edge cases: invalid URLs return NULL; https (default port, no path) and
+     * IPv6 literals are accepted (the connection will fail, but parse_url runs). */
+    struct seen junk;
+    memset(&junk, 0, sizeof(junk));
+    CHECK(edc_https_sse_client_new(NULL, NULL, NULL, on_sse, &junk) == NULL, "NULL url refused");
+    CHECK(edc_https_sse_client_new("not-a-url", NULL, NULL, on_sse, &junk) == NULL, "bad url refused");
+    CHECK(edc_https_sse_client_new("http://", NULL, NULL, on_sse, &junk) == NULL, "empty host refused");
     struct server srv;
     if (server_start(&srv) != 0) { fprintf(stderr, "cannot start server\n"); return 1; }
 
