@@ -30,6 +30,8 @@ static const char *kServerScript =
     "        sys.stdout.write('not json\\n'); sys.stdout.flush(); continue\n"
     "    if m=='hang':\n"
     "        time.sleep(5); continue\n"
+    "    if m=='quit':\n"
+    "        sys.exit(0)\n"
     "    if m=='rpcmethod':\n"
     "        out=json.dumps({'jsonrpc':'2.0','id':i,'error':{'code':-32601,'message':'nope'}})\n"
     "    elif m=='srvnotify':\n"
@@ -210,6 +212,26 @@ int main(void)
             for (int i = 0; i < 150 && c.replies == 0; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
             CHECK(c.replies == 1 && c.got_error == 1, "timeout produced an error reply");
             edc_mcp_transport_free(t4);
+        }
+    }
+
+    /* Server exit while a call is in flight: EOF fails the pending call. */
+    printf("\n-- server exit (EOF)\n");
+    {
+        c.replies = 0; c.got_error = 0;
+        cJSON *args = cJSON_CreateArray();
+        cJSON_AddItemToArray(args, cJSON_CreateString(script));
+        struct edc_mcp_transport *t5 = edc_mcp_transport_stdio_new(&loop, "python3", args, NULL, NULL, 5000,
+                                                                   NULL, on_reply, on_notify, &c);
+        cJSON_Delete(args);
+        CHECK(t5 != NULL, "transport created for EOF test");
+        if (t5)
+        {
+            sds f = edc_mcp_jsonrpc_request(32, "quit", NULL);
+            edc_mcp_transport_send(t5, f); sdsfree(f);
+            for (int i = 0; i < 150 && c.replies == 0; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
+            CHECK(c.replies == 1 && c.got_error == 1, "server exit surfaced as error reply");
+            edc_mcp_transport_free(t5);
         }
     }
 
