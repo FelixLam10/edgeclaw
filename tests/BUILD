@@ -1676,6 +1676,19 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 
+# Shared transport bridge: multi-item queues, NULL/closing guards, teardown with pending items.
+cc_test(
+    name = "test_mcp_transport_bridge",
+    srcs = ["test_mcp_transport_bridge.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "@cjson//:cjson",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+)
+
 # High-concurrency pressure on both HTTPS clients (run under --config=asan).
 cc_test(
     name = "test_https_stress",
