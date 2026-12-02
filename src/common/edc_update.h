@@ -45,6 +45,7 @@ typedef enum edc_update_outcome
     EDC_UPDATE_BAD_ARG,        /* a required argument was NULL or empty */
     EDC_UPDATE_CONNECT_FAILED, /* DNS, TCP, the TLS handshake, or an unreadable CA bundle */
     EDC_UPDATE_TIMEOUT,        /* no close event before the deadline */
+    EDC_UPDATE_NO_RESPONSE,    /* connected, but the peer closed without sending a status line */
     EDC_UPDATE_HTTP_STATUS,    /* answered with a status other than 200 */
     EDC_UPDATE_BODY_TOO_LARGE, /* the body passed |max_bytes| and was discarded */
     EDC_UPDATE_MALFORMED,      /* 200, but the body is not the release list */

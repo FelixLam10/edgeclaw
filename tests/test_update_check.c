@@ -406,6 +406,141 @@ static void test_silence_times_out(void)
     CHECK(diag.outcome == EDC_UPDATE_TIMEOUT, "and the outcome says the deadline fired");
 }
 
+/* A gateway that accepts the TLS connection and then closes WITHOUT an HTTP status line is
+ * the exact shape that produced "--update-check: the connection closed before answering".
+ * The client sees a polite close_notify (no ERROR event) and a status of 0. Two cases:
+ *  - when only the first attempt is dropped, the retry succeeds and the offer is found;
+ *  - when every attempt is dropped, the result is a failure outcome, never "up to date".
+ * The old code reported status 0 as EDC_UPDATE_OK, so a dropped HEAD probe was read as a 404
+ * (archive absent) and a dropped GET as an empty feed -- both silently looked like "current".
+ */
+/* GitHub answers an asset HEAD with 302 (redirect to the CDN) when the archive exists, 404
+ * when it does not. Our client follows the redirect; the CDN hop is flaky and can answer 618
+ * or close without responding. Existence must be decided by github.com's OWN first status:
+ * a 302 proves the asset is there even if the CDN hop that follows fails. Otherwise a real
+ * v0.1.23 looks like "no archive for this platform" = a false "up to date".
+ *
+ * Fixture: connection 1 = feed; connection 2 = HEAD probe answered 302 with a Location that
+ * points at connection 3; connection 3 closes cleanly with no HTTP response. The 302 alone
+ * must still produce the offer. */
+static void test_probe_redirect_302_means_asset_exists(void)
+{
+    printf("\n── a 302 asset probe whose CDN hop fails still means the asset exists ──\n");
+
+    char *body = feed_body("v9.9.9");
+    char *raw = http_response(200, "OK", body);
+
+    struct tls_stub s;
+    if (tls_stub_start(&s, g_cert, g_key, raw) != 0)
+    {
+        printf("    (skipped: cannot start the TLS server)\n");
+        free_body(raw);
+        free_body(body);
+        return;
+    }
+
+    /* The probe's 302 must carry a Location our client can follow. Point it at the stub's own
+     * port; s.port is known only after start, so build it here. The followed hop is a clean
+     * close with no response -- the flaky-CDN shape. */
+    char *loc = sdscatprintf(sdsempty(),
+                             "HTTP/1.1 302 Found\r\nLocation: https://localhost:%d/cdn/asset\r\n"
+                             "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                             s.port);
+    s.raw_response_2 = loc;
+    s.multi = true;
+    s.max_requests = 12;
+
+    /* Connection 3 (the followed hop) closes without answering. Use a per-connection flag:
+     * the silent close must apply only to the third connection, not the feed or the 302. */
+    s.silent_close_after = 3;
+    s.close_after_handshake = false;
+
+    sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
+    sds tag = NULL, asset = NULL;
+    edc_update_diag diag = {0};
+    const bool got = edc_update_check_ex(g_cert, url, "1.0.0", false, 1 << 20, 3000, &tag, &asset, &diag);
+    CHECK(got, "a 302 from the origin is enough to offer the release");
+    CHECK(tag && strcmp(tag, "v9.9.9") == 0, "and the real tag is reported");
+    CHECK(diag.outcome == EDC_UPDATE_OK, "with a definite offer, not an up-to-date guess");
+    if (tag)
+        sdsfree(tag);
+    if (asset)
+        sdsfree(asset);
+    sdsfree(url);
+    tls_stub_stop(&s);
+    free_body(loc);
+    free_body(raw);
+    free_body(body);
+}
+
+static void test_peer_closes_without_response(void)
+{
+    printf("\n── the peer closes without answering ──\n");
+    char *body = feed_body("v9.9.9");
+    char *raw = http_response(200, "OK", body);
+    char *probe = head_response(200);
+
+    struct tls_stub s;
+    if (tls_stub_start(&s, g_cert, g_key, raw) != 0)
+    {
+        printf("    (skipped: cannot start the TLS server)\n");
+        free_body(raw);
+        free_body(body);
+        free_body(probe);
+        return;
+    }
+    /* Connection 1 (the first GET) is dropped silently. The retry GET is connection 2, so
+     * it too must see the feed; only connection 3 onward is the HEAD archive probe. */
+    s.raw_response_2 = raw;
+    s.raw_response_3 = probe;
+    s.multi = true;
+    s.max_requests = 12;
+    s.silent_close_count = 1;
+    sds url = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s.port);
+
+    sds tag = NULL, asset = NULL;
+    edc_update_diag diag;
+    diag.outcome = EDC_UPDATE_OK;
+    diag.http_status = 0;
+    const bool got = edc_update_check_ex(g_cert, url, "1.0.0", false, 1 << 20, 2000, &tag, &asset, &diag);
+    CHECK(got, "a single dropped attempt is retried and the update is still found");
+    CHECK(tag && strcmp(tag, "v9.9.9") == 0, "and the retried check reports the real tag");
+    CHECK(diag.outcome == EDC_UPDATE_OK, "with a definite answer, not an up-to-date guess");
+    if (tag)
+        sdsfree(tag);
+    if (asset)
+        sdsfree(asset);
+    sdsfree(url);
+    tls_stub_stop(&s);
+
+    /* Every attempt dropped: nothing was determined. raw/body stay alive for this case. */
+    struct tls_stub s2;
+    if (tls_stub_start(&s2, g_cert, g_key, raw) != 0)
+    {
+        free_body(raw);
+        free_body(body);
+        free_body(probe);
+        return;
+    }
+    s2.multi = true;
+    s2.max_requests = 12;
+    s2.close_after_handshake = true; /* all connections close without a status line */
+    sds url2 = sdscatprintf(sdsempty(), "https://localhost:%d/repos/o/r/releases.atom", s2.port);
+    tag = NULL;
+    asset = NULL;
+    diag.outcome = EDC_UPDATE_OK;
+    const bool got2 = edc_update_check_ex(g_cert, url2, "1.0.0", false, 1 << 20, 2000, &tag, &asset, &diag);
+    CHECK(!got2, "a peer that never answers yields no offer");
+    CHECK(diag.outcome == EDC_UPDATE_NO_RESPONSE, "and the outcome says nothing was answered");
+    CHECK(diag.outcome != EDC_UPDATE_UP_TO_DATE, " crucially, NOT up to date -- nothing was determined");
+    CHECK(tag == NULL && asset == NULL, "and no tag or asset is invented");
+    sdsfree(url2);
+    tls_stub_stop(&s2);
+    free_body(raw);
+    free_body(body);
+    free_body(probe);
+}
+
 static void test_nothing_listening(void)
 {
     printf("\n── nothing is listening ──\n");
@@ -511,6 +646,8 @@ int main(void)
     test_oversized_body_offers_nothing();
     test_response_larger_than_one_tls_record();
     test_silence_times_out();
+    test_probe_redirect_302_means_asset_exists();
+    test_peer_closes_without_response();
     test_nothing_listening();
     test_degenerate_arguments();
 

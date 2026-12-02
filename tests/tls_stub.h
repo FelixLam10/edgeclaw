@@ -65,6 +65,25 @@ struct tls_stub
      * side, and it is a different client path from a clean close. */
     bool abrupt_close;
 
+    /* Complete the handshake, read the request, then send a polite TLS close_notify WITHOUT
+     * any HTTP bytes. This is an orderly session end, not a reset: mbedtls reports
+     * PEER_CLOSE_NOTIFY, the HTTPS client treats it as the normal end of the response, and the
+     * caller sees CLOSE with no ERROR and no status line. That is the exact shape an
+     * intercepting gateway produced intermittently on the release feed (status 0, no error),
+     * which used to be misread as "no archive / up to date". */
+    bool close_after_handshake;
+
+    /* How many of the first connections must close after the handshake without answering.
+     * With multi mode this models a gateway that drops the first attempt and answers the
+     * retry, so the update check's retry can be proven end to end. 0 means the flag above
+     * applies to every connection. */
+    int silent_close_count;
+
+    /* Like silent_close_count but for one specific connection number (1-based), regardless of
+     * the flag's global value. 0 = disabled. Lets a fixture make the Nth hop of a redirect
+     * chain close silently while earlier hops answer normally. */
+    int silent_close_after;
+
     /* After a completed handshake, write bytes straight to the socket instead of answering
      * through TLS: the client's mbedtls then reads a record it cannot decrypt. */
     bool garbage_after_handshake;
@@ -297,7 +316,12 @@ static void tls_stub_serve(struct tls_stub *s, int client_fd)
         }
     }
 
-    if (s->garbage_after_handshake)
+    if (s->close_after_handshake)
+    {
+        /* Handshake and request both happened, but no response is sent. Fall through to the
+         * shared close_notify below so the peer sees a clean TLS end with no status line. */
+    }
+    else if (s->garbage_after_handshake)
     {
         /* A syntactically shaped TLS record whose payload is not a valid ciphertext: the
          * client's mbedtls accepts the framing and fails the record authentication, which is
@@ -423,7 +447,15 @@ static void tls_stub_thread(void *arg)
             if (send(client_fd, ok, strlen(ok), 0) > 0)
                 s->served = 1;
         }
+        /* Apply the silent close only to the first |silent_close_count| connections. Set the
+         * flag just around serve(); tls_stub_serve reads it while this connection is live. */
+        const bool saved_silent = s->close_after_handshake;
+        if (s->silent_close_count > 0 && served <= s->silent_close_count)
+            s->close_after_handshake = true;
+        if (s->silent_close_after > 0 && served == s->silent_close_after)
+            s->close_after_handshake = true;
         tls_stub_serve(s, client_fd);
+        s->close_after_handshake = saved_silent;
         if (served == 1)
             snprintf(s->first_request, sizeof(s->first_request), "%s", tls_stub_last_request);
         s->raw_response = saved;
