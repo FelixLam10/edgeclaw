@@ -68,7 +68,24 @@ static void test_expand_env()
     v = edc_mcp_expand_env("key=$EDC_MCP_TEST_MISSING", &error);
     CHECK(v == NULL && error != NULL, "missing variable is an error");
     CHECK(strstr(error->message, "EDC_MCP_TEST_MISSING") != NULL, "error names the variable: %s", error->message);
-    edc_error_free(error);
+    edc_error_free(error); error = NULL;
+
+    /* Variable names may contain digits/underscores; multiple and adjacent vars expand; an
+     * unterminated ${...} and NULL input are handled without crashing. */
+    setenv("EDC_MCP_V1_X", "A", 1);
+    setenv("EDC_MCP_V2", "B", 1);
+    v = edc_mcp_expand_env("$EDC_MCP_V1_X${EDC_MCP_V2}", &error);
+    CHECK(v && strcmp(v, "AB") == 0, "adjacent vars expanded: '%s'", v ? v : "(null)");
+    sdsfree(v);
+    v = edc_mcp_expand_env("${EDC_MCP_V1_X", &error);
+    CHECK(v && strcmp(v, "${EDC_MCP_V1_X") == 0, "unterminated ${ kept literal: '%s'", v ? v : "(null)");
+    sdsfree(v);
+    v = edc_mcp_expand_env("${}", &error);
+    CHECK(v && strcmp(v, "${}") == 0, "empty ${} kept literal: '%s'", v ? v : "(null)");
+    sdsfree(v);
+    v = edc_mcp_expand_env(NULL, &error);
+    CHECK(v && sdslen(v) == 0, "NULL input => empty string");
+    sdsfree(v);
 }
 
 static void test_http_and_stdio()

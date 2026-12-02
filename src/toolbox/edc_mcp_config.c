@@ -42,6 +42,14 @@ sds edc_mcp_expand_env(const char *value, EdcError **error)
             name_start = end;
             while (*end && *end != '}')
                 end++;
+            if (*end != '}')
+            {
+                /* Unterminated ${...: emit the '$' literally and let the rest be copied as
+                 * ordinary characters on the following iterations. */
+                out = sdscat(out, "$");
+                p++;
+                continue;
+            }
         }
         else
         {

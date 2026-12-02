@@ -104,6 +104,17 @@ int main(void)
     struct edc_mcp_client *c = edc_mcp_client_new(t, "2025-06-18", on_tools, on_call, &o);
     edc_mcp_client_set_disconnect_cb(c, on_disconnected, &o);
 
+    printf("-- calls before READY are no-ops\n");
+    {
+        int before = f->nframes;
+        edc_mcp_client_call(c, 500, "search", NULL);
+        edc_mcp_client_refresh_tools(c);
+        edc_mcp_client_cancel(c, 500);
+        edc_mcp_client_refresh_tick_for_test(c); /* state != READY */
+        CHECK(f->nframes == before, "no frames emitted before handshake completes");
+        CHECK(o.result_calls == 0 && o.disconnects == 0, "no callbacks before READY");
+    }
+
     printf("-- handshake sequence\n");
     edc_mcp_client_start(c);
     CHECK(f->nframes == 1 && strstr(f->frames[0], "\"method\":\"initialize\"") != NULL,
@@ -200,6 +211,13 @@ int main(void)
         for (int i = 0; i < 3; i++) uv_run(&loop, UV_RUN_NOWAIT);
         CHECK(o.tools_calls == tools_before + 1, "refresh tick led to tools_fn (got %d->%d)",
               tools_before, o.tools_calls);
+        /* A second refresh while one is still pending must not stack another list. Start a
+         * fresh refresh (the previous one's reply was consumed above) and immediately tick
+         * again before answering it. */
+        edc_mcp_client_refresh_tick_for_test(c);
+        int again = f->nframes;
+        edc_mcp_client_refresh_tick_for_test(c);
+        CHECK(f->nframes == again, "duplicate refresh suppressed while one is in flight");
     }
 
     printf("-- transport disconnect\n");
