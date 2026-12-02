@@ -261,9 +261,11 @@ int main(void)
         }
     }
 
-    for (int i = 0; i < 50; i++) uv_run(&loop, UV_RUN_NOWAIT);
+    /* Let every deferred cleanup timer finish before stopping the loop. */
+    for (int i = 0; i < 100; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(5); }
     c.runner_stop = 1;
     uv_thread_join(&c.runner_tid);
+    for (int i = 0; i < 50; i++) uv_run(&loop, UV_RUN_NOWAIT);
     uv_loop_close(&loop);
 
     snprintf(cmd, sizeof(cmd), "rm -f '%s'", script);
