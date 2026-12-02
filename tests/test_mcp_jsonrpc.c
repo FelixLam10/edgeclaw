@@ -131,6 +131,22 @@ static void test_content_to_text()
           "text joined with markers: '%s'", text);
     sdsfree(text);
     cJSON_Delete(result);
+
+    /* A block without a type defaults to text; a non-array content and a NULL result are safe. */
+    result = cJSON_Parse("{\"content\":[{\"text\":\"untyped\"},{\"type\":\"image\"}]}");
+    text = edc_mcp_jsonrpc_content_to_text(result, NULL);
+    CHECK(text && strstr(text, "untyped") != NULL && strstr(text, "[image omitted: unknown]") != NULL,
+          "untyped block defaults to text, image without mimeType marked: '%s'", text ? text : "(null)");
+    sdsfree(text);
+    cJSON_Delete(result);
+    result = cJSON_Parse("{\"content\":{}}");
+    text = edc_mcp_jsonrpc_content_to_text(result, NULL);
+    CHECK(text && sdslen(text) == 0, "non-array content => empty text");
+    sdsfree(text);
+    cJSON_Delete(result);
+    text = edc_mcp_jsonrpc_content_to_text(NULL, NULL);
+    CHECK(text && sdslen(text) == 0, "NULL result => empty text");
+    sdsfree(text);
 }
 
 static void test_tools_and_cursor()
@@ -147,6 +163,14 @@ static void test_tools_and_cursor()
     CHECK(edc_mcp_jsonrpc_tools_from_list(result) != NULL, "empty tools array is still an array");
     CHECK(edc_mcp_jsonrpc_next_cursor(result) == NULL, "no cursor => NULL");
     cJSON_Delete(result);
+
+    /* Empty cursor string and wrong-typed fields are treated as absent. */
+    result = cJSON_Parse("{\"tools\":{},\"nextCursor\":\"\"}");
+    CHECK(edc_mcp_jsonrpc_next_cursor(result) == NULL, "empty cursor => NULL");
+    CHECK(edc_mcp_jsonrpc_tools_from_list(result) == NULL, "tools must be an array");
+    cJSON_Delete(result);
+    CHECK(edc_mcp_jsonrpc_tools_from_list(NULL) == NULL, "NULL result => NULL tools");
+    CHECK(edc_mcp_jsonrpc_next_cursor(NULL) == NULL, "NULL result => NULL cursor");
 }
 
 static void test_sanitize_and_signature()

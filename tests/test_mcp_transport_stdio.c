@@ -235,6 +235,32 @@ int main(void)
         }
     }
 
+    /* Cancelling a middle inflight among several: exercises the remove-from-middle branch
+     * of inflight_finish and the EOF failure of the remaining calls. */
+    printf("\n-- cancel middle inflight\n");
+    {
+        c.replies = 0; c.got_error = 0;
+        cJSON *args = cJSON_CreateArray();
+        cJSON_AddItemToArray(args, cJSON_CreateString(script));
+        struct edc_mcp_transport *t6 = edc_mcp_transport_stdio_new(&loop, "python3", args, NULL, NULL, 5000,
+                                                                   NULL, on_reply, on_notify, &c);
+        cJSON_Delete(args);
+        CHECK(t6 != NULL, "transport created for middle-cancel test");
+        if (t6)
+        {
+            for (int64_t id = 41; id <= 43; id++)
+            {
+                sds f = edc_mcp_jsonrpc_request(id, "hang", NULL);
+                edc_mcp_transport_send(t6, f); sdsfree(f);
+            }
+            uv_sleep(50); /* let the server see all three */
+            edc_mcp_transport_cancel(t6, 42);
+            for (int i = 0; i < 200 && c.replies < 3; i++) { uv_run(&loop, UV_RUN_NOWAIT); uv_sleep(10); }
+            CHECK(c.replies >= 1 && c.got_error >= 1, "middle cancel produced error replies");
+            edc_mcp_transport_free(t6);
+        }
+    }
+
     for (int i = 0; i < 50; i++) uv_run(&loop, UV_RUN_NOWAIT);
     c.runner_stop = 1;
     uv_thread_join(&c.runner_tid);
