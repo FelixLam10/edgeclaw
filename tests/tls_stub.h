@@ -481,7 +481,9 @@ static int tls_stub_start_ex(struct tls_stub *s, const char *cert_path, const ch
     addr.sin_port = 0; /* let the kernel pick, so parallel runs cannot collide */
     if (bind(s->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0)
         return -1;
-    if (listen(s->listen_fd, 4) != 0)
+    /* A backlog of 4 drops SYNs when a concurrency test queues dozens of connections at once
+     * (one request then completes without a 200). 128 is the ordinary server default. */
+    if (listen(s->listen_fd, 128) != 0)
         return -1;
     if (getsockname(s->listen_fd, (struct sockaddr *)&addr, &alen) != 0)
         return -1;
@@ -542,7 +544,9 @@ static int tls_stub_start_on_port(struct tls_stub *s, const char *cert_path, con
         return -1;
     if (bind(s->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0)
         return -1;
-    if (listen(s->listen_fd, 4) != 0)
+    /* A backlog of 4 drops SYNs when a concurrency test queues dozens of connections at once
+     * (one request then completes without a 200). 128 is the ordinary server default. */
+    if (listen(s->listen_fd, 128) != 0)
         return -1;
     if (getsockname(s->listen_fd, (struct sockaddr *)&addr, &alen) != 0)
         return -1;
@@ -578,7 +582,9 @@ static int tls_stub_start_v6(struct tls_stub *s, const char *cert_path, const ch
     addr.sin6_port = 0; /* kernel picks, as in the IPv4 stub */
     if (bind(s->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0)
         return -1;
-    if (listen(s->listen_fd, 4) != 0)
+    /* A backlog of 4 drops SYNs when a concurrency test queues dozens of connections at once
+     * (one request then completes without a 200). 128 is the ordinary server default. */
+    if (listen(s->listen_fd, 128) != 0)
         return -1;
     if (getsockname(s->listen_fd, (struct sockaddr *)&addr, &alen) != 0)
         return -1;
