@@ -207,6 +207,16 @@ int main(void)
 
             /* Manual controls: disable unregisters tools, enable reconnects, reconnect rebuilds.
              * An unknown name is a no-op (covers the name-miss paths). */
+            printf("\n-- NULL registry guards\n");
+            CHECK(edc_mcp_registry_server_count(NULL) == 0, "NULL server count = 0");
+            CHECK(edc_mcp_registry_reconnect_count(NULL) == 0, "NULL reconnect count = 0");
+            sds empty = edc_mcp_registry_status(NULL);
+            CHECK(empty && sdslen(empty) == 0, "NULL status = empty");
+            sdsfree(empty);
+            edc_mcp_registry_reconnect(NULL, "x");
+            edc_mcp_registry_set_enabled(NULL, "x", false);
+            edc_mcp_registry_free(NULL);
+
             printf("\n-- manual registry controls\n");
             edc_mcp_registry_set_enabled(r, "nosuch", false);
             edc_mcp_registry_reconnect(r, "nosuch");

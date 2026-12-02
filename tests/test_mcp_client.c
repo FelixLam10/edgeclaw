@@ -220,6 +220,16 @@ int main(void)
         CHECK(f->nframes == again, "duplicate refresh suppressed while one is in flight");
     }
 
+    printf("-- NULL guards\n");
+    CHECK(edc_mcp_client_state(NULL) == EDC_MCP_CLIENT_FAILED, "NULL state => FAILED");
+    edc_mcp_client_start(NULL); /* no crash */
+    edc_mcp_client_call(NULL, 1, "x", NULL);
+    edc_mcp_client_cancel(NULL, 1);
+    edc_mcp_client_refresh_tools(NULL);
+    edc_mcp_client_set_disconnect_cb(NULL, NULL, NULL);
+    edc_mcp_client_refresh_tick_for_test(NULL);
+    edc_mcp_client_free(NULL);
+
     printf("-- transport disconnect\n");
     {
         /* Leave one call in flight so on_disconnect exercises its pending-fail loop. */

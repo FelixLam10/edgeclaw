@@ -74,7 +74,15 @@ int main(void)
 
     /* NULL guards. */
     CHECK(edc_mcp_transport_enqueue_reply(t, NULL) == false, "NULL reply refused");
+    CHECK(edc_mcp_transport_enqueue_reply(NULL, NULL) == false, "NULL transport reply refused");
     CHECK(edc_mcp_transport_enqueue_notify(t, NULL, NULL) == false, "NULL notify refused");
+    CHECK(edc_mcp_transport_enqueue_notify(NULL, "x", NULL) == false, "NULL transport notify refused");
+    CHECK(edc_mcp_transport_enqueue_disconnect(NULL, "x") == false, "NULL transport disconnect refused");
+    CHECK(edc_mcp_transport_send(NULL, "{}") == false, "NULL transport send refused");
+    CHECK(edc_mcp_transport_send(t, NULL) == false, "NULL frame refused");
+    CHECK(edc_mcp_transport_loop(NULL) == NULL, "NULL transport loop NULL");
+    edc_mcp_transport_cancel(NULL, 1);
+    edc_mcp_transport_free(NULL);
     edc_mcp_reply_free(NULL); /* no-op */
 
     /* Enqueue several of each kind before the loop runs: multi-node drain loops. */
