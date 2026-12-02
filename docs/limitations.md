@@ -7,7 +7,7 @@ a limitation nobody wrote down becomes a bug report, and a limitation written do
 If something here is wrong — a feature listed as missing that now exists — that is a bug in
 this file. Fix the file in the same commit that adds the feature.
 
-Last reviewed: 2026-11-12 (v1.0.0 release preparation).
+Last reviewed: 2026-12-03 (v0.1.24 release preparation).
 
 ---
 
@@ -186,15 +186,20 @@ one `log_debug` line that never reaches the log file. That is the intended behav
 background check has nothing to tell a user that they could act on — but it means "no banner"
 is not evidence that the check ran. The check reads the github.com release feed and HEAD-probes
 archives, so it does not consume the anonymous **60 requests/hour/IP** API quota; a shared IP
-running out of that quota no longer turns the check into a misleading "up to date".
+running out of that quota no longer turns the check into a misleading "up to date". A
+connection that is dropped before the peer answers — measured behind a gateway that accepts the
+TLS session and then closes without a status line — is retried a few times before the round is
+called a failure, and an unanswered archive probe is never read as "no archive for this
+platform": that is the one mistake that would turn a flaky network into a confident "up to date".
 
 **Turning the check off also disables `/update`.** With `update_check: false` no check runs, so
 no version is ever on offer, so `/update` always answers "No update available". The network is
 completely quiet, which is what the setting promises, at the cost of the manual path through the
 command. To update with the check off, use the command the installer prints.
 
-**Once per launch, not once per session.** Roughly 10s after startup, with a 10s timeout. A
-session left open for days never looks again.
+**At launch and every 10 minutes after.** The first check runs roughly 10s after startup, then
+again every 10 minutes while the session is open, each with a 10s timeout. A version already
+announced is not announced twice.
 
 **No automatic restart.** The new binary is in place; quitting and starting again is the user's
 step. An automatic restart would interrupt whatever task is running.
@@ -247,7 +252,7 @@ Stated plainly, because "it compiles" is not evidence:
 | armv7 | Built locally (cross) and **run under `qemu-arm`**: the released shape of the binary starts and reports `platform linux/arm`. Not run on real armv7 hardware, and the Android device agent is compiled only. |
 | Real-model behaviour | The suite drives a fake LLM. Prompt and tool-choice quality is not asserted anywhere. |
 | macOS | Builds in CI (aarch64). Seatbelt sandbox paths are compiled, not exercised. The owner-only modes and the credential deny list added for this release are POSIX-guarded and were verified on Linux only; whether Seatbelt honours the same deny masks is not asserted. |
-| Updating | The check and the installer are driven end to end against a local TLS server (`tests/test_update_check.c`), and the real endpoint was exercised once by hand. What is **not** asserted anywhere: that a real release archive upgrades a real installation, that the installer succeeds on a real user's machine, and that the banner/dialog path is reached in a live session (it needs a published release and a version that parses — neither exists during development). |
+| Updating | The check and the installer are driven end to end against a local TLS server (`tests/test_update_check.c`), and the real endpoint has been exercised by hand repeatedly (most recently 70 consecutive runs that all found the current release). What is **not** asserted anywhere: that a real release archive upgrades a real installation, that the installer succeeds on a real user's machine, and that the banner/dialog path is reached in a live session (it needs a published release and a version that parses). |
 
 ## Known sharp edges
 
@@ -261,7 +266,8 @@ Not "unverified" — verified, and wrong in a narrow case:
   version to compare; it affects that diagnostic only.
   **A failed check and an up-to-date install print differently.** "up to date", "could not
   check: HTTP 403 (GitHub's unauthenticated rate limit, 60 requests/hour per IP)", "could not
-  check: no response before the deadline" are three separate lines, because collapsing them
+  check: no response before the deadline", "could not check: the peer closed the connection
+  without sending an HTTP response" are separate lines, because collapsing them
   was the command's own worst failure: it exists to tell those apart. The 403 line is now
   largely historical — the check reads the github.com feed and no longer spends API quota —
   but the outcome plumbing keeps non-200 statuses distinct. The exit status stays 0 in every
