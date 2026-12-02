@@ -1702,6 +1702,18 @@ cc_test(
     target_compatible_with = POSIX_ONLY,
 )
 
+# Isolated stdio spawn-failure scenario (deferred cleanup timers must not interleave).
+cc_test(
+    name = "test_mcp_transport_spawn_fail",
+    srcs = ["test_mcp_transport_spawn_fail.c"],
+    deps = [
+        "//src/toolbox:toolbox",
+        "@sds//:sds",
+        "@libuv",
+    ],
+    linkopts = LINK_OPTS,
+)
+
 # Dedicated SSE GET client: long-lived event-stream parsing and session-id propagation.
 cc_test(
     name = "test_https_sse_client",

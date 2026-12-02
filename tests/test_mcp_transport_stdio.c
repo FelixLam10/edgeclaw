@@ -109,11 +109,6 @@ int main(void)
     c.loop = &loop;
     uv_thread_create(&c.runner_tid, runner_thread, &c);
 
-    /* A command that cannot be spawned returns NULL (uv_spawn failure path). */
-    CHECK(edc_mcp_transport_stdio_new(&loop, "/nonexistent/mcp-binary", NULL, NULL, NULL, 1000,
-                                      NULL, on_reply, on_notify, &c) == NULL,
-          "missing command -> transport creation fails");
-
     cJSON *args = cJSON_CreateArray();
     cJSON_AddItemToArray(args, cJSON_CreateString(script));
     struct edc_mcp_transport *t =
