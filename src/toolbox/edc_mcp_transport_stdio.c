@@ -174,7 +174,13 @@ static void inflight_finish(struct stdio_impl *im, struct inflight *node)
     if (*pp == node)
         *pp = node->next;
     if (!uv_is_closing((uv_handle_t *)&node->timer))
+    {
+        /* Stop first: uv_close() itself calls uv_timer_stop(), and a timer that has already
+         * fired can have heap_node == NULL while UV_HANDLE_ACTIVE is still set -- letting
+         * uv_close do the stop then walks a NULL heap node (UBSan on x86_64). */
+        uv_timer_stop(&node->timer);
         uv_close((uv_handle_t *)&node->timer, inflight_timer_closed);
+    }
     else
         free(node);
 }
