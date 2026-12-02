@@ -86,6 +86,14 @@ static void test_expand_env()
     v = edc_mcp_expand_env(NULL, &error);
     CHECK(v && sdslen(v) == 0, "NULL input => empty string");
     sdsfree(v);
+    /* '$-' is not a variable name start: the '$' stays literal. */
+    v = edc_mcp_expand_env("$-X", &error);
+    CHECK(v && strcmp(v, "$-X") == 0, "$- stays literal: '%s'", v ? v : "(null)");
+    sdsfree(v);
+    setenv("1INVALID", "nope", 1);
+    v = edc_mcp_expand_env("$1INVALID", &error);
+    CHECK(v && strcmp(v, "$1INVALID") == 0, "digit-leading name is literal: '%s'", v ? v : "(null)");
+    sdsfree(v);
 }
 
 static void test_http_and_stdio()

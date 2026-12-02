@@ -209,6 +209,23 @@ static void test_sanitize_and_signature()
     CHECK(strcmp(clean, "hello world !") == 0, "control chars collapsed: '%s'", clean);
     sdsfree(clean);
 
+    clean = edc_mcp_jsonrpc_sanitize_description(NULL, 0);
+    CHECK(clean && sdslen(clean) == 0, "NULL description => empty");
+    sdsfree(clean);
+    clean = edc_mcp_jsonrpc_sanitize_description("\n\n\t", 0);
+    CHECK(clean && sdslen(clean) == 0, "only control chars => empty");
+    sdsfree(clean);
+    /* max_len caps the output; the 1000 default applies when max_len == 0. */
+    char long_desc[1200];
+    memset(long_desc, 'x', sizeof(long_desc) - 1);
+    long_desc[sizeof(long_desc) - 1] = '\0';
+    clean = edc_mcp_jsonrpc_sanitize_description(long_desc, 50);
+    CHECK(clean && sdslen(clean) == 50, "max_len respected: %zu", clean ? sdslen(clean) : 0);
+    sdsfree(clean);
+    clean = edc_mcp_jsonrpc_sanitize_description(long_desc, 0);
+    CHECK(clean && sdslen(clean) == 1000, "default cap 1000: %zu", clean ? sdslen(clean) : 0);
+    sdsfree(clean);
+
     cJSON *schema = cJSON_Parse("{\"type\":\"object\",\"properties\":{"
         "\"query\":{\"type\":\"string\"},"
         "\"limit\":{\"type\":\"integer\"},"
