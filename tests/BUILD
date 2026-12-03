@@ -2282,6 +2282,25 @@ cc_test(
     }),
 )
 
+# Incremental rendering: replays Screen::DiffToString()'s bytes onto a virtual
+# terminal and compares the result cell by cell with a full repaint. A wrong
+# span, a split wide character or a leaked style shows up as a cell mismatch.
+cc_test(
+    name = "test_diff_render",
+    srcs = ["test_diff_render.cpp"],
+    deps = [
+        "@ftxui//:dom",
+        "@ftxui//:screen",
+    ],
+    linkstatic = True,
+    # ftxui's color.cpp calls pow(); with nothing else pulling libm in, the
+    # C++ runtime alone is not enough.
+    linkopts = TUI_TEST_LINK_OPTS + select({
+        "//:windows": [],
+        "//conditions:default": ["-lm"],
+    }),
+)
+
 cc_test(
     name = "test_llm_error_kind",
     srcs = ["test_llm_error_kind.c"],
