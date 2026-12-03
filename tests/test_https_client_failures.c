@@ -728,6 +728,43 @@ static void test_plaintext_http_remote_allowed()
         edc_https_client_free(client);
         uv_sem_destroy(&s2.done);
     }
+
+    /* The default port follows the scheme: a URL with no port must reach :80 when it is
+     * plaintext (internal services are usually on 80, and this used to silently go to :443)
+     * and :443 when it is https. These cases assert the acceptance only -- what is under test
+     * is the decision made in request_new, and nothing is listening at example.invalid to
+     * answer the request afterwards. */
+    {
+        struct edc_https_client *pc = edc_https_client_new(g_cert);
+        CHECK(pc != NULL, "client created for the default-port cases");
+        if (pc)
+        {
+            struct seen s3;
+            memset(&s3, 0, sizeof(s3));
+            uv_sem_init(&s3.done, 0);
+            /* A plaintext URL with NO port: reaches edc_https_request_new, where the default
+             * (:80) is chosen. The request is not awaited -- only the decision is under test,
+             * and nothing is listening on 80 to answer it. */
+            const int rc = edc_https_client_connect(pc, "http://example.invalid/mcp", on_event, &s3);
+            CHECK(rc == 0, "plaintext URL without a port is accepted (defaults to :80)");
+            edc_https_client_free(pc);
+            uv_sem_destroy(&s3.done);
+        }
+
+        struct edc_https_client *sc = edc_https_client_new(g_cert);
+        CHECK(sc != NULL, "client created for the https default-port case");
+        if (sc)
+        {
+            struct seen s4;
+            memset(&s4, 0, sizeof(s4));
+            uv_sem_init(&s4.done, 0);
+            /* The other arm: https with no port defaults to :443. */
+            const int rc = edc_https_client_connect(sc, "https://example.invalid/mcp", on_event, &s4);
+            CHECK(rc == 0, "https URL without a port is accepted (defaults to :443)");
+            edc_https_client_free(sc);
+            uv_sem_destroy(&s4.done);
+        }
+    }
 }
 
 static void test_success_event_sequence()

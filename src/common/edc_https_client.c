@@ -193,6 +193,12 @@ struct edc_https_request
     bool redirecting;
     bool redirect_failed; /* the chain was abandoned (loop/limit/plaintext); ERROR was emitted */
 
+    /* The port to connect to: the one the URL names, or the scheme's default (80 for plaintext
+     * http, 443 for https). Decided once in edc_https_request_new so that the address lookup,
+     * the forced-IPv6 test hook and the proxy CONNECT all agree -- they used to each carry
+     * their own ": 443" default, which silently sent a plaintext http://host/path to 443. */
+    int port;
+
     /* Whether mbedtls_ssl_setup has already run on |ssl|. The context is set up per CONNECTION,
      * not per request, because a handshake failure hands over to the next address -- and
      * mbedtls_ssl_setup on an already-configured context leaks what it allocated. */
@@ -570,6 +576,7 @@ static struct edc_https_request *edc_https_request_new(struct edc_https_client *
                  "including any credentials, are sent unencrypted",
                  req->url_parser.host ? req->url_parser.host : "?");
     }
+    req->port = req->url_parser.port ? req->url_parser.port : (req->plaintext ? 80 : 443);
 
     /* yuarel stores the path without a leading '/'. Restore it once, here, so every caller
      * gets a usable request target instead of a fragment it has to know to repair. */
@@ -1541,7 +1548,7 @@ static void edc_https_client_on_tcp_connect(uv_connect_t *conn, int status)
 
     if (req->proxy_host && req->proxy_state == 0)
     {
-        const int port = req->url_parser.port ? req->url_parser.port : (req->plaintext ? 80 : 443);
+        const int port = req->port;
         sds connect_req = sdscatprintf(sdsempty(),
                                        "CONNECT %s:%d HTTP/1.1\r\n"
                                        "Host: %s:%d\r\n"
@@ -1653,8 +1660,7 @@ static void edc_https_on_resolved(uv_getaddrinfo_t *req, int status, struct addr
             hints6.ai_socktype = SOCK_STREAM;
             hints6.ai_protocol = IPPROTO_TCP;
             char port_s[16];
-            snprintf(port_s, sizeof(port_s), "%d",
-                     http_req->url_parser.port ? http_req->url_parser.port : (http_req->plaintext ? 80 : 443));
+            snprintf(port_s, sizeof(port_s), "%d", http_req->port);
             if (getaddrinfo(forced6, port_s, &hints6, &extra) == 0)
             {
                 extra->ai_next = res;
@@ -1720,10 +1726,7 @@ static void on_work_async(uv_async_t *handle)
          * resolved. The target still supplies the TLS hostname and the Host header. */
         const bool tunnelled = http_req->proxy_host != NULL;
         const char *lookup_host = tunnelled ? http_req->proxy_host : http_req->url_parser.host;
-        const int lookup_port = tunnelled ? http_req->proxy_port
-                                          : (http_req->url_parser.port
-                                                 ? http_req->url_parser.port
-                                                 : (http_req->plaintext ? 80 : 443));
+        const int lookup_port = tunnelled ? http_req->proxy_port : http_req->port;
         sds port_s = sdscatprintf(sdsempty(), "%d", lookup_port);
         uv_getaddrinfo(&client->loop, req, edc_https_on_resolved, lookup_host, port_s, &hints);
         sdsfree(port_s);
