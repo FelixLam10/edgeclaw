@@ -35,6 +35,19 @@ brief in three bullets, and the second turns those bullets into a two-sentence a
 
 ![EdgeClaw running a two-task pipeline and displaying the resulting announcement](docs/media/task-pipeline.gif)
 
+### Working sessions
+
+**Reviewing a code change.** The diff shows a new slow-response case in an MCP transport
+test. The task history and checklist remain visible alongside the edited lines.
+
+![Inline diff of the C transport test with four completed checklist items in the sidebar](docs/media/mcp-transport-diff.jpg)
+
+**Checking background work.** Two tasks examined the same C function in parallel. One
+looked for an edge case and the other suggested unit tests. Both appear in `/task list`,
+with their outputs available separately.
+
+![Task list showing the edge-case review and test suggestions in separate completed groups](docs/media/background-tasks.png)
+
 ## What you get
 
 - **Task control in one terminal.** Watch task states and results in the sidebar. Continue
