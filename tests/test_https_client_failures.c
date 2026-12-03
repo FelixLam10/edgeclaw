@@ -679,21 +679,55 @@ static void test_plaintext_http_loopback()
     close(srv.listen_fd);
 }
 
-static void test_plaintext_http_remote_refused()
+static void test_plaintext_http_remote_allowed()
 {
-    TEST("http:// to a non-loopback host is refused synchronously");
+    TEST("http:// to a non-loopback host is accepted and speaks plain HTTP");
 
+    /* The gate this replaces refused any non-loopback http:// synchronously. That is exactly
+     * the case an enterprise user has: an MCP server on the internal network that never got a
+     * certificate. Writing an explicit http:// URL is the request for plaintext, so it must be
+     * honoured rather than second-guessed.
+     *
+     * The host is 0.0.0.0: our loopback check does NOT classify it as loopback (it is not
+     * "localhost", "::1" or "127.x"), so this really takes the remote-plaintext branch -- while
+     * connecting to 0.0.0.0 lands on the local server, so the case needs no second interface
+     * and no real network. */
+    static const char *response =
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n" "pong";
+    struct mcp_plain_server srv;
+    if (!mcp_plain_server_start(&srv, response))
+    {
+        CHECK(false, "could not start the plaintext server");
+        return;
+    }
+    char url[128];
+    snprintf(url, sizeof(url), "http://0.0.0.0:%d/mcp", srv.port);
+
+    struct seen s;
+    const bool closed = run(url, &s);
+    CHECK(closed && !s.timed_out, "the non-loopback plaintext request completed");
+    CHECK(s.status == 200, "got HTTP 200 over remote plaintext (got %d)", s.status);
+    CHECK(s.body && strcmp(s.body, "pong") == 0, "got the plain body: '%s'", s.body ? s.body : "(null)");
+    CHECK(s.error[0] == '\0', "no error: %.80s", s.error);
+    free_seen(&s);
+    uv_thread_join(&srv.thread);
+    close(srv.listen_fd);
+
+    /* And the synchronous refusal is gone: connect() now takes ownership and returns 0 for a
+     * remote plaintext URL instead of -1. Nothing is listening at example.com in the sandbox,
+     * so the request itself is left to fail later; only the acceptance is asserted here. */
     struct edc_https_client *client = edc_https_client_new(g_cert);
     CHECK(client != NULL, "client created");
-    if (!client)
-        return;
-    struct seen s;
-    memset(&s, 0, sizeof(s));
-    /* priv ownership stays with the caller on a -1 return (documented contract). */
-    const int rc = edc_https_client_connect(client, "http://example.com/mcp", on_event, &s);
-    CHECK(rc == -1, "connect() refuses remote plaintext synchronously (got %d)", rc);
-    CHECK(s.n_events == 0, "and delivered no event");
-    edc_https_client_free(client);
+    if (client)
+    {
+        struct seen s2;
+        memset(&s2, 0, sizeof(s2));
+        uv_sem_init(&s2.done, 0);
+        const int rc = edc_https_client_connect(client, "http://example.com/mcp", on_event, &s2);
+        CHECK(rc == 0, "connect() accepts remote plaintext (got %d)", rc);
+        edc_https_client_free(client);
+        uv_sem_destroy(&s2.done);
+    }
 }
 
 static void test_success_event_sequence()
@@ -1293,7 +1327,7 @@ int main(void)
     test_timeout();
     test_idle_deadline_resets_on_body();
     test_plaintext_http_loopback();
-    test_plaintext_http_remote_refused();
+    test_plaintext_http_remote_allowed();
     test_success_event_sequence();
     test_status_only_bodyless();
 
