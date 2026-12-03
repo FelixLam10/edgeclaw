@@ -177,6 +177,43 @@ int main(void)
     pthread_join(srv.thread, NULL);
     close(srv.listen_fd);
     for (int i = 0; i < 4; i++) if (s.payloads[i]) sdsfree(s.payloads[i]);
+
+    /* The same plaintext policy as the POST transport: http:// is accepted for a host that is
+     * NOT loopback. This is the shape an internal MCP server without a certificate has, and it
+     * is worth an end-to-end case rather than only a parse check -- the client must really
+     * connect and stream. The host is 0.0.0.0: not classified as loopback by our check, so the
+     * "plaintext to a non-loopback host" warning path runs, while connecting to it lands on the
+     * local server, so the case needs no second interface and no real network. */
+    {
+        struct server srv2;
+        if (server_start(&srv2) != 0)
+        {
+            CHECK(false, "could not start the second server");
+        }
+        else
+        {
+            char url2[160];
+            snprintf(url2, sizeof(url2), "http://0.0.0.0:%d/mcp", srv2.port);
+            struct seen s2;
+            memset(&s2, 0, sizeof(s2));
+            struct edc_https_sse_client *c2 = edc_https_sse_client_new(url2, NULL, NULL, on_sse, &s2);
+            CHECK(c2 != NULL, "non-loopback plaintext http URL accepted");
+            if (c2)
+            {
+                for (int i = 0; i < 300 && (s2.connected < 1 || s2.events < 2); i++)
+                    uv_sleep(10);
+                CHECK(s2.connected >= 1, "connected to a non-loopback plaintext host (got %d)", s2.connected);
+                CHECK(s2.events >= 2, "and streamed through it (got %d events)", s2.events);
+                CHECK(strstr(srv2.last_request, "GET /mcp ") != NULL, "the request target was sent");
+                edc_https_sse_client_free(c2);
+            }
+            srv2.stop = 1;
+            shutdown(srv2.listen_fd, SHUT_RDWR);
+            pthread_join(srv2.thread, NULL);
+            close(srv2.listen_fd);
+            for (int i = 0; i < 4; i++) if (s2.payloads[i]) sdsfree(s2.payloads[i]);
+        }
+    }
     printf("\n=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
